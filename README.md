@@ -1,433 +1,419 @@
 # Bare-Metal Preemptive & Cooperative Micro-RTOS for ARM Cortex-M3
 
-A lightweight, deterministic real-time operating system engineered from first principles for the **STM32F103RB (ARM Cortex-M3)**. This project implements exception-driven context switching, dual-stack isolation, atomic synchronization, and deterministic timekeeping without third-party vendor HAL libraries.
+A lightweight, deterministic real-time operating system engineered from first principles for the **STM32F103RB (ARM Cortex-M3)**.
+
+Built without vendor HAL libraries or dynamic heap allocation (`malloc`), this kernel implements exception-driven context switching, dual-stack privilege isolation, an **O(1) intrusive doubly circular linked-list scheduler**, atomic `LDREX`/`STREX` synchronization, and non-blocking DMA-based UART transmission backed by a circular ring buffer.
+
+---
 
 ## Table of Contents
 
-- [1. Architectural Overview](#1-architectural-overview)
-- [2. Memory Geometry and Stack Partitioning](#2-memory-geometry-and-stack-partitioning)
-- [3. Task Control Block (TCB) Architecture](#3-task-control-block-tcb-architecture)
-- [4. Synthetic Exception Frames](#4-synthetic-exception-frames)
-- [5. System Bootstrap and ISB Synchronization](#5-system-bootstrap-and-isb-synchronization)
-- [6. PendSV Context-Switching Engine](#6-pendsv-context-switching-engine)
-- [7. Atomic Synchronization and Memory Ordering](#7-atomic-synchronization-and-memory-ordering)
-- [8. Preemptive Timekeeping with SysTick](#8-preemptive-timekeeping-with-systick)
-  
+1. [Architectural Overview](#1-architectural-overview)
+2. [Memory Geometry and Stack Partitioning](#2-memory-geometry-and-stack-partitioning)
+3. [Task Control Block and Intrusive Linked Lists](#3-task-control-block-and-intrusive-linked-lists)
+4. [Synthetic Exception Frames](#4-synthetic-exception-frames)
+5. [System Bootstrap and Privilege Isolation](#5-system-bootstrap-and-privilege-isolation)
+6. [SVC System Call Dispatcher](#6-svc-system-call-dispatcher)
+7. [PendSV Context-Switching Engine and Scheduler](#7-pendsv-context-switching-engine-and-scheduler)
+8. [Atomic Synchronization](#8-atomic-synchronization)
+9. [Preemptive Timekeeping with SysTick](#9-preemptive-timekeeping-with-systick)
+10. [Asynchronous USART2 Transmission via DMA](#10-asynchronous-usart2-transmission-via-dma)
+11. [Hardware Verification](#11-hardware-verification)
+
 ---
 
 ## 1. Architectural Overview
 
 ### Key Features
 
-- **Hybrid Scheduling:** 1 ms preemptive time-slicing via SysTick, paired with low-overhead voluntary yielding via PendSV.
-- **Context Management:** Dual-frame model with hardware-stacked caller registers and software-saved callee registers (R4–R11).
-- **Dual-Stack Operation:** Uses the Main Stack Pointer (MSP) for kernel exceptions and private Process Stack Pointer (PSP) frames for user tasks.
-- **Atomic Synchronization:** Non-blocking mutex acquisition using ARMv7-M exclusive-access instructions (`LDREX` / `STREX`).
-- **Memory Consistency:** Explicit Data Memory Barriers (`DMB`) and GCC inline assembly constraints.
-- **Task Delay and State Management:** Millisecond countdown timers and automatic blocked-to-ready state transitions.
-- **Stack Watermarking:** Canary signature patterns for inspecting stack usage in the debugger.
+- **Intrusive Kernel Queues (O(1)):** Static sentinel-headed doubly circular `ready_list` and `wait_list` using compile-time `offsetof` and `container_of` pointer arithmetic. No dynamic memory allocation and no heap fragmentation.
+- **Hybrid Scheduling:** 1 ms preemptive round-robin time-slicing via `SysTick`, cooperative sleeping via `SVC_TASK_YIELD`, spin-yield via `SVC_PENDSV`, and a dedicated `idle_task` fallback when all user tasks are blocked.
+- **Dual-Stack and Privilege Isolation:** Kernel exceptions execute in Privileged Handler mode using MSP, while user tasks execute in Unprivileged Thread mode (`CONTROL = 0x03`) using isolated PSP stacks.
+- **Non-Blocking DMA Serial Pipeline:** Asynchronous `USART2_TX` transmission through DMA1 Channel 7 and a 256-byte power-of-two circular ring buffer, eliminating CPU polling of the USART transmit register.
+- **Atomic Synchronization:** Mutex acquisition using ARMv7-M exclusive access instructions (`LDREX` / `STREXEQ`), `DMB` memory barriers, and GCC early-clobber (`=&r`) constraints.
 
 ### Target Hardware and Serial Interface
 
-| Component         | Configuration                        |
-| ----------------- | ------------------------------------ |
-| Development board | STMicroelectronics NUCLEO-F103RB     |
-| Processor core    | ARM Cortex-M3 (ARMv7-M architecture) |
-| SRAM              | 20 KB                                |
-| Flash             | 128 KB                               |
-| System clock      | 8 MHz internal RC oscillator (HSI)   |
-| Serial interface  | USART2                               |
-| UART pins         | PA2 (TX), PA3 (RX)                   |
-| Baud rate         | 115200 baud                          |
-| Serial format     | 8-N-1                                |
+| Component | Configuration |
+|---|---|
+| Development board | STMicroelectronics NUCLEO-F103RB |
+| Processor core | ARM Cortex-M3 (ARMv7-M architecture) |
+| SRAM | 20 KB (`0x20000000`–`0x20005000`) |
+| Flash | 128 KB |
+| System clock | 8 MHz internal RC oscillator (HSI) |
+| Serial interface | USART2 (PA2 TX, PA3 RX) + DMA1 Channel 7 |
+| Baud rate | 115200 baud |
+| Serial format | 8-N-1 |
 
 ### USART2 Baud Rate Derivation
 
-The USART2 peripheral clock is assumed to be 8 MHz. With the STM32 USART baud-rate generator operating in its standard 16-times oversampling mode:
+With an 8 MHz peripheral clock and 16× oversampling:
 
-[
-USARTDIV= (f\_{PCLK}) / {16 \* Baud_rate }
-]
+\[
+USARTDIV = \frac{8,000,000}{16 \times 115,200}
+= 4.3402778
+\]
 
-Substituting the target clock and baud rate:
-
-[
-USARTDIV=(8,000,000) / (16 \* 115,200)
-]
-
-[
-USARTDIV = 4.3402778
-]
-
-The `USART2_BRR` register encodes the mantissa and fractional portions of this divisor.
-
-| Field                | Calculation                               | Value |
-| -------------------- | ----------------------------------------- | ----- |
-| Mantissa (bits 15:4) | Integer part of `USARTDIV`                | `0x4` |
-| Fraction (bits 3:0)  | 0.3402778 \* 16 = 5.444 ==> rounded off 5 | `0x5` |
-
-Therefore:
+| Field | Calculation | Value |
+|---|---|---|
+| Mantissa (bits 15:4) | Integer part of USARTDIV | `0x4` |
+| Fraction (bits 3:0) | `0.3402778 × 16 ≈ 5` | `0x5` |
 
 ```c
-USART2->BRR = 0x0045;
+usart2->BRR = 0x0045; /* 115200 baud @ 8 MHz */
 ```
-
-This value assumes an 8 MHz USART2 peripheral clock. The actual peripheral clock configuration must match this assumption.
 
 ---
 
 ## 2. Memory Geometry and Stack Partitioning
 
-The Cortex-M3 uses a **full-descending stack model**: stack allocation proceeds toward lower addresses, with the stack pointer decremented when space is allocated.
+The Cortex-M3 uses a full-descending stack model (`STMDB` to push and `LDMIA` to pop). The stack pointer is decremented before storing data, and the stack grows toward lower memory addresses.
 
-### SRAM Address Map
+### SRAM Address Map (20 KB Total)
 
-The STM32F103RB provides 20 KB of SRAM, spanning:
+| Memory Region | Address Range | Size |
+|---|---|---:|
+| Kernel / Exception Handler (MSP) | `0x20004800`–`0x20005000` | 2 KB |
+| Task 0 Private Stack (PSP) | `0x20004400`–`0x20004800` | 1 KB |
+| Task 1 Private Stack (PSP) | `0x20004000`–`0x20004400` | 1 KB |
+| Task 2 Private Stack (PSP) | `0x20003C00`–`0x20004000` | 1 KB |
+| Task 3 Private Stack (PSP) | `0x20003800`–`0x20003C00` | 1 KB |
+| Idle Task Private Stack (PSP) | `0x20003400`–`0x20003800` | 1 KB |
+| Static `.data`, `.bss` and DMA Buffer | `0x20000000`–`0x20003400` | 13 KB |
 
-- **SRAM start:** `0x20000000`
-- **SRAM end (exclusive):** `0x20005000`
-- **Initial MSP value:** `0x20005000`
-
-### Proposed Memory Partition
-
-| Region                           | Address Range             |  Size |
-| -------------------------------- | ------------------------- | ----: |
-| Kernel / exception-handler stack | `0x20004800`–`0x20005000` |  2 KB |
-| Task 0 private stack             | `0x20004400`–`0x20004800` |  1 KB |
-| Task 1 private stack             | `0x20004000`–`0x20004400` |  1 KB |
-| Task 2 private stack             | `0x20003C00`–`0x20004000` |  1 KB |
-| Task 3 private stack             | `0x20003800`–`0x20003C00` |  1 KB |
-| Remaining SRAM                   | `0x20000000`–`0x20003800` | 14 KB |
-
-The remaining 14 KB is intended for `.data`, `.bss`, and other static structures.
-
-The final linker configuration must ensure that these regions do not overlap with global variables, heap allocations, startup data, or other SRAM objects. The reserved 14 KB must not be considered available in its entirety unless the actual linker map confirms that it is free.
+The separation of MSP and PSP provides independent kernel exception handling and task execution stacks.
 
 ---
 
-## 3. Task Control Block (TCB) Architecture
+## 3. Task Control Block and Intrusive Linked Lists
 
-The `TCB_t` structure stores execution state and scheduling metadata for each task.
+Instead of dynamically allocating wrapper nodes using `malloc`, each `TCB_t` embeds a `list_node_t` directly inside its 32-byte structure.
 
-### TCB Memory Layout
+The `ready_list` and `wait_list` use standalone sentinel head nodes initialized to point to themselves rather than `NULL`.
 
-| Offset        | Field           | Description                                       |
-| ------------- | --------------- | ------------------------------------------------- |
-| `0x00`        | `psp_value`     | Saved task stack pointer                          |
-| `0x04`        | `task_handler`  | Task entry-point function pointer                 |
-| `0x08`        | `state`         | Task state (`TASK_READY = 0`, `TASK_BLOCKED = 1`) |
-| `0x0C`        | `ticks_to_wait` | Millisecond sleep countdown                       |
-| `0x10`–`0x1F` | Reserved        | Four 32-bit padding words                         |
+This design allows constant-time insertion and removal while avoiding invalid null-pointer edge cases.
 
-The intended TCB size is **32 bytes**, equivalent to (2^5) bytes.
+### TCB Memory Layout (32 Bytes)
 
-This allows assembly code to calculate the TCB address using a left shift by five bits.
+| Offset | Field | Description |
+|---|---|---|
+| `0x00` | `psp_value` | Current top-of-stack PSP for the task |
+| `0x04` | `task_handler` | Task entry-point function pointer |
+| `0x08` | `state` | Task state (`TASK_READY = 0`, `TASK_BLOCK = 1`) |
+| `0x0C` | `ticks_to_wait` | Millisecond sleep countdown |
+| `0x10`–`0x17` | `node` | Embedded `list_node_t` (`next`, `prev`) |
+| `0x18`–`0x1F` | `reserve[2]` | Two 32-bit padding words |
 
-```asm
-; R1 = base address of user_tasks
-; R2 = task index
+### Recovering the TCB Using `container_of`
 
-ADD R3, R1, R2, LSL #5
+Since `ready_list` and `wait_list` maintain pointers to the embedded `list_node_t`, the kernel recovers the enclosing `TCB_t` through compile-time offset arithmetic.
+
+```c
+#define container_of(ptr, type, member) \
+    ((type *)((uint8_t *)(ptr) - offsetof(type, member)))
 ```
 
-The address calculation is:
+The scheduler uses two fundamental operations:
 
-[
-R3 =user_tasks+(task_index \* 32)
-]
+- `insert_node()`: Inserts a node at the tail using `list->prev`.
+- `remove_node()`: Unlinks a node in O(1) time.
+
+This intrusive linked-list implementation avoids separate node allocations and unnecessary memory overhead.
 
 ---
 
 ## 4. Synthetic Exception Frames
 
-A newly created task has never been preempted. Without initialization, attempting to restore its execution context would load invalid values into registers and potentially trigger a fault.
+A newly initialized task has never been preempted. Therefore, `init_single_task_stack()` pre-populates a 16-word (64-byte) synthetic exception frame on each task's private stack.
 
-The `init_tasks_stack()` function prepares a synthetic stack frame so that a new task can enter the normal context-restoration mechanism.
+This allows `PendSV_Handler` and `launch_task_0()` to restore task contexts uniformly.
 
-### 4.1 Hardware-Saved Frame
+### Exception Frame Layout
 
-The Cortex-M exception mechanism stacks eight 32-bit registers.
+| Frame Component | Size | Contents |
+|---|---|---|
+| Hardware-saved frame | 8 words (32 bytes) | `xPSR`, `PC`, `LR`, `R12`, `R3`–`R0` |
+| Software-saved frame | 8 words (32 bytes) | `R11`–`R4` |
 
-| Register | Purpose                        |
-| -------- | ------------------------------ |
-| R0–R3    | Argument and working registers |
-| R12      | Scratch register               |
-| LR       | Link register                  |
-| PC       | Program counter                |
-| xPSR     | Program status register        |
+Important initialization details:
 
-The synthetic frame initializes the following values:
+- `DUMMY_XPSR = 0x01000000` sets the xPSR Thumb-state T bit. This is required when Tasks 1–3 and the Idle Task launch through PendSV exception return (`EXC_RETURN = 0xFFFFFFFD`) to avoid an INVSTATE UsageFault.
+- `((uint32_t)task_handler) | 1U` ensures bit 0 is set when `launch_task_0()` branches to the task handler using `BX R0`.
 
-- **xPSR:** `0x01000000`, setting the Thumb-state bit.
-- **PC:** Task entry address, represented according to the toolchain's Thumb function-pointer conventions.
-- **LR:** `0xFFFFFFFD`, an `EXC_RETURN` value indicating a return to Thread mode using PSP.
+---
 
-### 4.2 Software-Saved Frame
+## 5. System Bootstrap and Privilege Isolation
 
-The RTOS separately saves R4–R11 in software. The initial frame must contain these eight registers in the order expected by the context-switching assembly.
+`launch_task_0()` bootstraps Task 0 directly from Privileged Thread mode using MSP.
 
-The proposed synthetic frame occupies 16 words, or 64 bytes:
+The initialization sequence is:
 
-| Frame component      |                    Size | Purpose                  |
-| -------------------- | ----------------------: | ------------------------ |
-| Hardware-saved frame |      8 words / 32 bytes | R0–R3, R12, LR, PC, xPSR |
-| Software-saved frame |      8 words / 32 bytes | R4–R11                   |
-| **Total**            | **16 words / 64 bytes** | Initial task context     |
+1. Double-dereference `current_tcb` to access `user_tasks[0].psp_value`.
+2. Restore `R4–R11` using `LDMIA R0!, {R4-R11}` and configure PSP using `MSR PSP, R0`.
+3. Write `0x03` to CONTROL:
+   - `SPSEL = 1`: Select PSP for Thread mode.
+   - `nPRIV = 1`: Enter Unprivileged Thread mode.
+4. Execute an `ISB` instruction to synchronize the instruction pipeline after the CONTROL register update.
+5. Restore the remaining registers (`R0–R3`, `R12`, and LR).
+6. Extract the task PC, discard the synthetic xPSR using `ADD SP, SP, #4`, and branch to `T0_handler` using `BX R0`.
 
-The initialized software-saved frame can contain recognizable canary signatures for debugging.
+After initialization, user tasks execute in Unprivileged Thread mode on their private PSP stacks, while kernel exception handlers retain privileged access through MSP.
 
-The resulting stack pointer is stored in:
+---
+
+## 6. SVC System Call Dispatcher
+
+Since user tasks execute in Unprivileged Thread mode (`nPRIV = 1`), privileged kernel operations are accessed through the Supervisor Call (SVC) exception.
+
+### SVC Exception Handling
+
+1. `SVC_Handler` is implemented as a naked assembly handler.
+2. It tests bit 2 of LR using `TST LR, #4` and an `ITE EQ` block to determine whether the exception frame resides on MSP or PSP.
+3. The appropriate stack pointer is passed in R0.
+4. Execution branches to `SVC_HANDLER_C`, preserving the original `EXC_RETURN`.
+5. `SVC_HANDLER_C` reads the stacked PC from `sram_addr[6]` and extracts the 8-bit SVC immediate:
 
 ```c
-user_tasks[i].psp_value
+svc_number = ((uint8_t *)pc_value)[-2];
 ```
 
-The synthetic frame layout must match the precise register-save and register-restore order implemented by `PendSV_Handler` and `launch_task_0()`.
+### Implemented System Calls
+
+| SVC Number | Macro | Action |
+|---:|---|---|
+| `0` | `SVC_PENDSV` | Pends PendSV (`SCB->ICSR |= 1U << 28`) during mutex contention |
+| `1` | `SVC_TASK_YIELD` | Blocks the current task, initializes its sleep countdown, moves its node to `wait_list`, and pends PendSV |
+| `2` | `SVC_DMA_USART` | Enqueues a string into the DMA transmission circular ring buffer |
+| `3` | `SVC_TASK_PAL` | Restores Privileged Thread mode (`CONTROL = 0x02`) |
 
 ---
 
-## 5. System Bootstrap and ISB Synchronization
+## 7. PendSV Context-Switching Engine and Scheduler
 
-Task 0 is started through `launch_task_0()` without requiring a previously running task to be preempted.
+`PendSV_Handler` is implemented as a naked exception handler and configured at the lowest exception priority (`0xFF`).
 
-### Initialization Sequence
+This ensures context switching is deferred until higher-priority exceptions and interrupts have completed.
 
-1. Retrieve Task 0's saved stack pointer from its TCB.
-2. Restore R4–R11 using `LDMIA`.
-3. Load the appropriate stack address into the hardware PSP using `MSR PSP`.
-4. Set `CONTROL.SPSEL = 1` to select PSP for Thread mode.
-5. Execute an Instruction Synchronization Barrier (`ISB`).
-6. Restore the remaining registers according to the synthetic stack-frame layout.
-7. Transfer execution to Task 0 using the intended launch sequence.
+### Context-Switching Sequence
 
-### Why ISB Is Required
+**1. Save the outgoing task context**
 
-After writing `CONTROL`, an `ISB` ensures subsequent instruction execution observes the updated architectural state.
+- Read PSP using `MRS R0, PSP`.
+- Save `R4–R11` using `STMDB R0!, {R4-R11}`.
+- Store the updated PSP in `current_tcb->psp_value`.
 
-```asm
-MSR CONTROL, R0     ; Select PSP for Thread mode
-ISB                 ; Synchronize subsequent instruction execution
-```
+**2. Schedule the next task**
 
-### Initial Stack Restoration
+Call `schedule_next_task()` while preserving `R12` and LR.
 
-The launch routine may restore the synthetic frame manually, but every stack adjustment must correspond to the actual frame layout.
+The function uses `CPSID I` and `CPSIE I` to protect scheduler operations.
 
-For example:
+Scheduling logic:
 
-```asm
-ADD SP, SP, #4
-```
+- If `current_tcb != &idle_task` and the current task is `TASK_READY`, rotate its node from the front of `ready_list` to the back.
+- If `ready_list` is empty, select `idle_task`.
+- Otherwise, select the task represented by `container_of(ready_list.next, TCB_t, node)`.
 
-is valid for skipping a word only if that word genuinely occupies the current stack position and the subsequent branch uses the correct restored program counter or exception-return value.
+**3. Restore the incoming task context**
 
-The initialization routine and launch routine must agree on which stack pointer is active and where each register is stored.
+- Restore `R12` and LR.
+- Load the selected task's saved PSP.
+- Restore `R4–R11` using `LDMIA R0!, {R4-R11}`.
+- Update PSP using `MSR PSP, R0`.
+- Return using `BX LR`.
 
----
-
-## 6. PendSV Context-Switching Engine
-
-`PendSV_Handler` performs task context switching. A naked assembly routine can be used to prevent compiler-generated prologue and epilogue instructions from interfering with manually managed stack frames.
-
-### Phase 1: Save the Outgoing Context
-
-1. Read the active task PSP using `MRS R0, PSP`.
-2. Save R4–R11 using `STMDB`.
-3. Calculate the outgoing task's TCB address.
-4. Store the updated PSP in `user_tasks[current_task].psp_value`.
-
-Example:
-
-```asm
-MRS R0, PSP
-STMDB R0!, {R4-R11}
-
-LDR R1, =user_tasks
-ADD R3, R1, R2, LSL #5
-STR R0, [R3]
-```
-
-Here, `R2` must contain the outgoing task index.
-
-### Phase 2: Select the Next Ready Task
-
-The scheduler searches for a task whose state is `TASK_READY`.
-
-For four tasks, the round-robin index can wrap using a bit mask:
-
-```asm
-ADD R3, R3, #1
-AND R3, R3, #0x03
-```
-
-The scheduler checks the task-state field at offset `0x08` and continues searching until it finds a runnable task.
-
-The implementation must guarantee that at least one task remains runnable or provide an idle task for situations in which all other tasks are blocked.
-
-### Phase 3: Restore the Incoming Context
-
-1. Calculate the incoming task's TCB address.
-2. Load its saved PSP value.
-3. Restore R4–R11 using `LDMIA`.
-4. Update the hardware PSP using `MSR PSP`.
-5. Load the appropriate `EXC_RETURN` value into LR.
-6. Execute `BX LR` to initiate exception return.
-
-Example TCB lookup:
-
-```asm
-LDR R1, =user_tasks
-ADD R0, R1, R3, LSL #5
-LDR R0, [R0]
-LDMIA R0!, {R4-R11}
-MSR PSP, R0
-```
-
-This example assumes that the first word of each TCB contains `psp_value`. The actual assembly must preserve the selected task index and all values still needed by the handler.
-
-### Exception Return and Tail-Chaining
-
-During a valid exception return, the Cortex-M hardware restores the hardware-stacked registers and resumes the selected execution context.
-
-ARM tail-chaining can reduce exception-handling latency when another exception is pending. It does not guarantee that a complete task switch finishes in six clock cycles; actual timing depends on the instructions executed, memory behavior, exception state, and processor implementation.
+The Cortex-M3 hardware automatically restores the remaining eight-word exception frame during exception return.
 
 ---
 
-## 7. Atomic Synchronization and Memory Ordering
+## 8. Atomic Synchronization
 
-Thread synchronization is implemented using a non-blocking mutex based on ARMv7-M exclusive-access instructions.
+Shared access to the serial printing resource is coordinated through:
 
-### 7.1 Hardware Test-and-Set
+- `mutex_acquire()`
+- `mutex_release()`
 
-The intended `Hardware_Try_Lock()` sequence is:
+### Hardware Exclusive Access
 
-1. `LDREX` reads the lock and establishes an exclusive reservation.
-2. `CMP` checks whether the lock equals zero.
-3. `IT EQ` conditionally executes the next instruction.
-4. `STREXEQ` attempts to write `1` only when the lock is free and the exclusive reservation remains valid.
+The mutex implementation uses the ARMv7-M exclusive access mechanism:
 
-The status returned by `STREX` must be checked. If the exclusive store fails, the caller must retry or report that acquisition failed.
+- `LDREX` reads the lock while establishing an exclusive monitor.
+- `STREXEQ` conditionally attempts to acquire the lock when its value is zero.
+- `IT EQ` controls conditional execution of the exclusive store.
+- GCC early-clobber (`=&r`) constraints prevent input/output register aliasing.
+- `"cc"` and `"memory"` clobbers prevent unsafe compiler reordering.
+- `DMB` barriers enforce memory ordering during acquisition and release.
 
-### 7.2 Preemption Safety
+### Cooperative Yield During Contention
 
-The exclusive monitor determines whether an exclusive store can complete successfully. Interrupts and exceptions can affect exclusive-access behavior, so the implementation must not assume that a reservation remains valid across arbitrary exception handling or scheduling activity.
+When a task cannot acquire the mutex:
 
-A failed exclusive store must be handled explicitly.
+1. It invokes `SVC #0x00` (`SVC_PENDSV`).
+2. The kernel pends PendSV.
+3. The task remains in `TASK_READY` state.
+4. The scheduler rotates the task through the ready queue.
 
-### 7.3 GCC Inline Assembly Constraints
+This allows other ready tasks to execute without blocking the entire system.
 
-| Constraint | Purpose                                                                                           |
-| ---------- | ------------------------------------------------------------------------------------------------- |
-| `=&r`      | Early-clobber output constraint that prevents unsafe register overlap with inputs                 |
-| `cc`       | Declares that condition-code flags are modified                                                   |
-| `memory`   | Compiler barrier indicating that the assembly may access memory beyond explicitly listed operands |
+---
 
-These constraints control compiler optimization and register allocation. They do not, by themselves, provide hardware memory ordering.
+## 9. Preemptive Timekeeping with SysTick
 
-### 7.4 Acquire-Release Semantics
-
-Appropriate `DMB` instructions can enforce memory ordering around successful lock acquisition and release.
-
-**Acquire barrier:**
+SysTick is configured for a 1 ms periodic interrupt using the 8 MHz system clock.
 
 ```c
-__asm volatile ("DMB" ::: "memory");
+SysTick->LOAD = 8000 - 1;
 ```
 
-This orders protected memory accesses after successful acquisition.
+### Task Wake-Up Mechanism
 
-**Release barrier:**
+`SysTick_Handler` traverses only `wait_list`, using safe forward caching:
 
 ```c
-__asm volatile ("DMB" ::: "memory");
-mutex->lock = 0;
+next = curr->next;
 ```
 
-This ensures preceding protected memory accesses are ordered before the lock is released.
+This preserves the next node before unlinking the current one.
 
-A complete mutex implementation must ensure that:
+For every waiting task:
 
-- Only the owner releases the lock.
-- Failed acquisitions never enter the critical section.
-- The `STREX` result is checked.
-- The lock's memory access and barrier sequence matches the intended synchronization design.
+1. Decrement `ticks_to_wait`.
+2. Check whether `ticks_to_wait == 0`.
+3. If the countdown expires, set the task state to `TASK_READY`.
+4. Remove its node from `wait_list`.
+5. Insert it at the back of `ready_list`.
 
-On contention, a task may yield by setting `PENDSVSET` in `SCB_ICSR`, provided the scheduler and task-state logic make this appropriate. Requesting a context switch alone does not block the task or guarantee that another task acquires the lock.
+After traversing the entire waiting queue, PendSV is requested if one or more tasks have become ready.
+
+This ensures all tasks whose sleep countdowns expire on the same tick are processed before the context switch.
+
+### Exception Priority Architecture
+
+| Exception / IRQ | Priority | Purpose |
+|---|---:|---|
+| SysTick | `0x80` | Periodic timekeeping and task wake-up |
+| SVC | `0x80` | System call dispatch |
+| DMA1 Channel 7 | `0x80` | DMA transmission completion |
+| PendSV | `0xFF` | Deferred context switching |
+
+Equal priority among SysTick, SVC, and DMA1 Channel 7 prevents these handlers from preempting one another during kernel queue and ring-buffer updates.
+
+PendSV has the lowest priority to ensure context switching occurs after higher-priority exception processing.
 
 ---
 
-## 8. Preemptive Timekeeping with SysTick
+## 10. Asynchronous USART2 Transmission via DMA
 
-SysTick provides periodic timekeeping for task delays and scheduler wake-ups.
+To avoid stalling the CPU inside `SVC_Handler` while polling `USART2->SR` for the TXE flag, serial transmission is decoupled through:
 
-### 8.1 Periodic Tick Configuration
+- A 256-byte circular ring buffer: `transmit_buffer[256]`.
+- DMA1 Channel 7 configured for USART2 TX.
+- An interrupt-driven transmission completion mechanism.
 
-For an 8 MHz processor clock and a 1 ms tick:
+### Producer: Enqueuing Serial Data
 
-[
-T\_{\text{tick}}=0.001\text{ s}
-]
+`usart2_dma_print()` is invoked through `SVC #0x02`.
 
-The number of clock cycles per tick is:
+The producer:
 
-[
-N=f\_{\text{CPU}}\times T\_{\text{tick}}
-]
-
-[
-N=8,000,000\times0.001=8,000
-]
-
-The SysTick reload register is configured as follows:
+1. Temporarily disables interrupts using `CPSID I`.
+2. Copies characters into `transmit_buffer[tx_head]`.
+3. Uses power-of-two masking for circular indexing:
 
 ```c
-SysTick->LOAD = 8000 - 1;  /* 1 ms at 8 MHz */
+next_head_pos = (tx_head + 1U) & (TX_BUFFER_SIZE - 1U);
 ```
 
-The reload value is `7999` because the timer counts through the reload value, including zero.
+4. Checks for a full buffer using `next_head_pos == tx_tail`.
+5. If DMA is idle (`!dma_busy`), calls `dma_kick_tx()` to initiate transmission.
+6. Restores interrupts using `CPSIE I`.
 
-This assumes SysTick uses the 8 MHz processor clock and that the clock configuration is correct.
+### DMA Configuration
 
-### 8.2 SysTick Handler
+DMA1 Channel 7 is configured with:
 
-On each tick, `SysTick_Handler`:
+| Register / Setting | Configuration |
+|---|---|
+| USART2 CR3 | `DMAT = 1` |
+| CPAR | Address of `USART2->DR` |
+| CMAR | Address of `transmit_buffer[tx_tail]` |
+| MINC | `1` (Memory increment enabled) |
+| DIR | `1` (Memory-to-peripheral) |
+| TCIE | `1` (Transfer complete interrupt enabled) |
+| PSIZE / MSIZE | 8-bit |
 
-1. Decrements `ticks_to_wait` for blocked tasks.
-2. Transitions tasks to `TASK_READY` when their delay expires.
-3. Sets the PendSV pending bit when scheduling is required.
+### Consumer: DMA Transfer Completion
 
-The exact scheduling policy determines whether a context switch occurs on every tick or only when necessary.
+`DMA1_Channel7_IRQHandler()` handles completed DMA transfers.
 
-### 8.3 Exception Priority Architecture
+On the TCIF7 flag (`DMA1->ISR`, bit 25):
 
-PendSV is assigned the lowest priority so context switching can be deferred until higher-priority interrupts have been serviced.
+1. Clear the transfer-complete flag.
+2. Disable DMA1 Channel 7.
+3. Advance the tail pointer:
 
-Example configuration:
-
-- **PendSV:** Lowest priority, using the appropriate priority encoding.
-- **SysTick:** Higher priority than PendSV.
-
-If SysTick preempts an active PendSV handler, the interrupted handler context is stacked on MSP because both execute in Handler mode.
-
-The nested exception return uses:
-
-```asm
-EXC_RETURN = 0xFFFFFFF1
+```c
+tx_tail = (tx_tail + dma_tx_len) & (TX_BUFFER_SIZE - 1U);
 ```
 
-This value represents a return to Handler mode using MSP. The processor restores the interrupted handler context and resumes PendSV.
+4. If `tx_tail != tx_head`, immediately initiate the next contiguous DMA transfer.
+5. Otherwise, clear `dma_busy = 0`.
+
+This mechanism handles circular-buffer wrap-around by transmitting contiguous chunks sequentially, without requiring CPU-driven character-by-character transmission.
 
 ---
 
-## Learning Objectives
+## 11. Hardware Verification
 
-This project develops practical understanding of:
+The RTOS has been tested on the **STM32 NUCLEO-F103RB** development board using the ST-Link Virtual COM Port.
 
-- ARM Cortex-M exception handling and exception return.
-- Task context switching through PendSV.
-- MSP and PSP stack management.
-- Interrupt-driven scheduling and task delays.
-- Atomic synchronization using exclusive-access instructions.
-- Memory ordering and GCC inline assembly constraints.
-- Bare-metal embedded software development without vendor HAL libraries.
+### Serial Configuration
+
+| Parameter | Value |
+|---|---|
+| Interface | USART2 |
+| Baud rate | 115200 |
+| Data bits | 8 |
+| Parity | None |
+| Stop bits | 1 |
+| Terminal | PuTTY |
+
+### Task Execution Verification
+
+Four user tasks were verified executing at their configured sleep intervals:
+
+| Task | Sleep Interval |
+|---|---:|
+| Task 0 | 500 ms |
+| Task 1 | 750 ms |
+| Task 2 | 1000 ms |
+| Task 3 | 1250 ms |
+
+### PuTTY Serial Output
+
+The following output demonstrates the execution of all four tasks:
+
+```text
+THIS IS TASK 0
+THIS IS TASK 1
+THIS IS TASK 2
+THIS IS TASK 3
+THIS IS TASK 0
+THIS IS TASK 1
+THIS IS TASK 0
+THIS IS TASK 2
+THIS IS TASK 3
+```
+
+### Hardware Demonstration
+
+https://github.com/Ashesh-1792/Cortex-M3-MicroRTOS/blob/main/PuTTY_Output.png
+
+*Serial output captured from the STM32F103RB running the RTOS.*
+
+---
+
+## Project Repository
+
+**Repository:** [Cortex-M3-MicroRTOS](https://github.com/Ashesh-1792/Cortex-M3-MicroRTOS)
 
