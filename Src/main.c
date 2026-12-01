@@ -17,645 +17,1060 @@
  */
 
 #include <stdint.h>
+#include<stddef.h>
+
 
 #if !defined(__SOFT_FP__) && defined(__ARM_FP)
   #warning "FPU is not initialized, but the project is compiling for an FPU. Please initialize the FPU before use."
 #endif
 
-/*MEMORY AND HARDWARE DEFINITIONS */
+
+/*a container_of macro using the offsetof(type, member) operator
+	 * to find the base address of the TCB of a task using its
+	 * specific member of the structure based TCB_t
+	 * offsetof(type, ptr) is a neat trick based on the concept that
+	 * at compile time the compiler is aware of the members of the struct
+	 * offset_of(type_t,member) is defined as (size_t)(&(((type_t *)0x00)->member))
+	 * the compiler assumes that type_t type structure resides at the address
+	 * 0x00000000 and then it calcuates the offset for example we focus on the
+	 * member node so the offset we get is 0x00000010 which is 16 in decimal
+	 * which is still an address hence we use the address & operator to cancel
+	 * out the -> ( membership operator) and we typecast it with size_t to get
+	 * a constant integer value */
+#define container_of(ptr, type, member)	((type*)((uint8_t *)ptr - offsetof(type, member)))
+
+/*Tasks PSP memory region and MSP memory region mapping*/
 #define SRAM_BASE	(0x20000000U)
-#define SRAM_SIZE	((20) * (1024))
+#define SRAM_SIZE	((20) * (1024U))
 #define SRAM_END	((SRAM_BASE) + (SRAM_SIZE))
 
-#define MSP_SIZE	((2) * (1024U))
 #define MSP_BASE	SRAM_END
+#define MSP_SIZE	((2) * (1024U))
 
 #define TASK_PSP_SIZE	(1024U)
 #define MAX_TASKS	(4U)
 
-/*FULL DESCENDING STACK PUSH - DECREMENT + PUSH. POP - POP + INCREMENT
- * MSP REGION | TASK_0_PSP | TASK_1_PSP | .... | TASK_N-1_PSP STACK LAYOUT*/
-
 #define TASK_0_PSP	((MSP_BASE) - (MSP_SIZE))
-#define TASK_1_PSP	(((MSP_BASE) - (MSP_SIZE)) - (1 * TASK_PSP_SIZE))
-#define TASK_2_PSP	(((MSP_BASE) - (MSP_SIZE)) - (2 * TASK_PSP_SIZE))
-#define TASK_3_PSP	(((MSP_BASE) - (MSP_SIZE)) - (3 * TASK_PSP_SIZE))
+#define TASK_1_PSP	(((MSP_BASE) - (MSP_SIZE)) - (1U * TASK_PSP_SIZE))
+#define TASK_2_PSP	(((MSP_BASE) - (MSP_SIZE)) - (2U * TASK_PSP_SIZE))
+#define TASK_3_PSP	(((MSP_BASE) - (MSP_SIZE)) - (3U * TASK_PSP_SIZE))
+#define IDLE_TASK_PSP	(((MSP_BASE) - (MSP_SIZE)) - (4U * TASK_PSP_SIZE))
 
-#define DUMMY_XPSR	(0x01000000U)
+/*The memory pattern in SRAM is MSP | TASK_0_PSP | TASK_1_PSP | TASK_2_PSP | TASK_3_PSP*/
+
+#define DUMMY_XPSR	(0x01000000U) /*specifically T bit of the EPSR register which is set
+to prevent INVSTATE usage fault since this is a thumb 2 ISA */
+
 #define TASK_READY	(0U)
-#define TASK_BLOCKED	(1U)
+#define TASK_BLOCK	(1U)
 
-/*SYSTEM CORE REGISTERS MACROS*/
 
-/*SYSTEM CONTROL BLOCK REGISTERS*/
-#define SCB_ICSR	(*(volatile uint32_t *)0xE000ED04U)
-#define SCB_SHPR2	(*(volatile uint32_t *)0xE000ED1CU)
-#define SCB_SHPR3	(*(volatile uint32_t *)0xE000ED20U)
-#define SYSTICK_CONTROL	(*(volatile uint32_t *)0xE000E010U)
-#define SYSTICK_LOAD	(*(volatile uint32_t *)0xE000E014U)
-#define SYSTICK_VAL	(*(volatile uint32_t *)0xE000E018U)
+/*System core registers*/
 
-/*MEMORY MAPPED IO MACROS FOR I/O REGISTERS*/
-#define RCC_APB2ENR      (*((volatile uint32_t *)0x40021018U))/*RESET AND CLOCK CONTROL ON APB2 BUS
-ENABLES THE CLOCK FOR GPIO PORT*/
-#define RCC_APB1ENR      (*((volatile uint32_t *)0x4002101CU))/*RESET AND CLOCK CONTROL ON APB1 BUS
-ENABLES THE CLOCK FOR THE USART2*/
-#define GPIOA_CRL        (*((volatile uint32_t *)0x40010800U))/*GPIO PORT A CONFIG REGISTER LOW
-TO CONFIGURE PHYSICAL PINS 0 TO 7*/
-#define USART2_SR        (*((volatile uint32_t *)0x40004400U))/*USART2 STATUS REGISTER :- USED TO CHECK IF
-THE DATA IS TRANSMITTED OR NOT*/
-#define USART2_DR        (*((volatile uint32_t *)0x40004404U))/*USART 2 DATA REGISTER THE HARDWARE BUFFER
-TO WRITE THE CHARACTERS*/
-#define USART2_BRR       (*((volatile uint32_t *)0x40004408U))/*USART2 BAUD RATE REGISTER TO DIVIDE THE
-CLOCK TO SET THE TRANSMISSION SPEED*/
-#define USART2_CR1       (*((volatile uint32_t *)0x4000440CU))/*USART2 CONTROL REGISTER 1 TO TURN ON
-THE USART2 */
+#define SCB_BASE	(0XE000ED00U)
 
-#define SVC_PENDSV	(0U)
-#define SVC_TASK_YIELD	(1U)
-#define SVC_USART_SEND	(2U)
-#define SVC_TASK_PRIV	(3U)
-
-/*RTOS DATA STRUCTURES*/
-
-//THE TASK CONTROL BLOCK
 typedef struct
 {
-	volatile uint32_t psp_value;
-	void(*task_handler)(void);
-	volatile uint32_t state;
-	volatile uint32_t ticks_to_wait;
-	volatile uint32_t reserved[4]; /*padding to have a TCB of 32 bytes*/
+		volatile uint32_t CPUID;
+		volatile uint32_t ICSR;
+		volatile uint32_t VTOR;
+		volatile uint32_t AIRCR;
+		volatile uint32_t SCR;
+		volatile uint32_t CCR;
+		volatile uint32_t SHPR1;
+		volatile uint32_t SHPR2;
+		volatile uint32_t SHPR3;
+		volatile uint32_t SHCRS;
+		volatile uint32_t CFSR;
+		volatile uint32_t HFSR;
+		volatile uint32_t MMAR;
+		volatile uint32_t BFAR;
+	}SCB_type;
+
+#define SCB	((SCB_type *)SCB_BASE)
+/********************************************/
+#define nvic_base	(0xE000E100U)
+
+	typedef struct
+	{
+		volatile uint32_t ISER[8];
+		volatile uint32_t reserved0[24];
+
+		volatile uint32_t ICER[8];
+		volatile uint32_t reserved1[24];
+
+		volatile uint32_t ISPR[8];
+		volatile uint32_t reserved2[24];
+
+		volatile uint32_t ICPR[8];
+		volatile uint32_t reserved3[24];
+
+		volatile uint32_t IABR[8];
+		volatile uint32_t reserved4[56];
+
+		volatile uint8_t IPR[240];
+
+	}nvic_type;
+
+#define nvic	((nvic_type *)nvic_base)
+
+/****************************/
+
+/*systick configuration registers*/
+typedef struct
+{
+	volatile uint32_t CTRL;
+	volatile uint32_t LOAD;
+	volatile uint32_t VAL;
+	volatile uint32_t CALIB;
+	}systick_type;
+
+#define systick_base	(0xE000E010U)
+#define systick	((systick_type *)systick_base)
+/*********************************/
+
+/*Peripheral clock and Peripheral registers*/
+#define RCC_AHBENR	(*(volatile uint32_t *)0x40021014U)
+#define RCC_APB2ENR	(*(volatile uint32_t *)0x40021018U)
+#define RCC_APB1ENR	(*(volatile uint32_t *)0x4002101CU)
+
+typedef struct
+{
+	volatile uint32_t CRL;
+	volatile uint32_t CRH;
+	volatile uint32_t IDR;
+	volatile uint32_t ODR;
+	volatile uint32_t BSRR;
+	volatile uint32_t BRR;
+	volatile uint32_t LCKR;
+	}GPIO_type;
+
+#define gpioa_base	(0x40010800U)
+#define gpioa	((GPIO_type *)gpioa_base)
+
+/************************************************/
+
+#define DMA1_BASE	(0X40020000U)
+
+typedef struct
+{
+	volatile uint32_t CCR;
+	volatile uint32_t CNDTR;
+	volatile uint32_t CPAR;
+	volatile uint32_t CMAR;
+	volatile uint32_t reserved; /*padding between 2 channels*/
+	}dma_channel;
+
+typedef struct
+{
+		volatile uint32_t ISR;
+		volatile uint32_t IFCR;
+		dma_channel channel[7];
+	}dma1_type;
+
+#define dma1	((dma1_type *)DMA1_BASE)
+
+
+/*************************************************/
+
+typedef struct
+{
+	volatile uint32_t SR;
+	volatile uint32_t DR;
+	volatile uint32_t BRR;
+	volatile uint32_t CR1;
+	volatile uint32_t CR2;
+	volatile uint32_t CR3;
+	volatile uint32_t GTPR;
+	}usart_type;
+
+#define usart2_base	(0x40004400U)
+#define usart2	((usart_type *)usart2_base)
+
+/***********************************************/
+
+#define SVC_PENDSV	(0u)
+#define SVC_TASK_YIELD	(1u)
+#define SVC_DMA_USART	(2u)
+#define SVC_TASK_PAL	(3U)
+
+
+	/*Intrusive task based ready and wait list with node as the TCB_t */
+
+	/*this is meta structure that serves as sentinel head node to maintain 2 queues in the
+	 * form of intrusive doubly circular linked lists - ready_list and wait_list*/
+	typedef struct list_node
+	{
+		struct list_node *next;
+		struct list_node *prev;
+
+
+		}list_node_t;
+
+
+
+	/*to insert a new node in the list at the end of the list the pushback operation*/
+		static inline void insert_node(list_node_t *list, list_node_t *new_node)
+		{
+				list_node_t *old_node = list->prev; /*this is the accurate last inserted
+				node of the list*/
+
+				old_node->next = new_node;
+				new_node->prev = old_node;
+				new_node->next = list;
+				list->prev = new_node;
+
+		}
+
+	/*to initialize the lists -- self pointing doubly circular intrusive linked lists
+	 * we cannot initialize lists as null because in arm m3 arch the null translates to
+	 * 0x00000000 which is actually memory mapped I/O the FLASH region vector table section
+	 * address*/
+		static inline void list_init(list_node_t *list)
+		{
+			list->next = list;
+			list->prev = list;
+		}
+
+
+		/*checking if the list is empty or not*/
+	static inline int is_list_empty(list_node_t *list)
+	{
+			return(list->next == list);
+		}
+
+	/*remove a node from the list*/
+	static inline void remove_node(list_node_t *target_node)
+	{
+			list_node_t *left_node = target_node->prev;
+			list_node_t *right_node = target_node->next;
+
+				left_node->next = right_node;
+				right_node->prev = left_node;
+
+				target_node->next = target_node;
+				target_node->prev = target_node;
+		}
+
+	/************************************************************/
+
+
+	/*RTOS data structures, context switching mechanism, task scheduling and
+	 * synchronization mechanisms*/
+
+	typedef struct
+	{
+		volatile uint32_t psp_value;
+		void (*task_handler)(void);
+		volatile uint32_t state;
+		volatile uint32_t ticks_to_wait;
+		list_node_t node;
+		volatile uint32_t reserve[2];
 	}TCB_t;
 
-// TASK CONTROL BLOCK ARRAY FOR 4 TASKS
-TCB_t user_tasks[MAX_TASKS];
+	/*global user tasks array and its elements used as a node in the intrusive linked
+	 * lists*/
+	TCB_t user_tasks[MAX_TASKS];
 
-//variable to hold the current task value
-volatile uint8_t current_task;
+	/*An idle task TCB_t used when all the user tasks are in wait list*/
+	TCB_t idle_task;
 
-//THE CUSTOM DATATYPE FOR MUTEX VARIABLE
-typedef struct{
+	/*ready list sentinel head node and wait list sentinel head node*/
+	list_node_t ready_list;
+	list_node_t wait_list;
 
-	volatile uint32_t lock;
-}mutex_t;
+	TCB_t * volatile current_tcb = &user_tasks[0]; /*pointer variable of type TCB_t
+	to store the address of the task under execution. Here we can see that volatile is
+	after the data_type because first TCB_t is a composite data type and its members
+	are volatile and not the entire TCB_t --- */
 
-//THE MUTEX VARIABLE
-mutex_t m = {0};
+	/*mutex variable*/
+	typedef struct
+	{
+		volatile uint32_t lock;
+	}mutex_t;
+
+	mutex_t mutex = {0}; /*global shared mutex variable initialized with value 0 to indicate
+	the lock is free */
+
+	/*DMA BASED TRANSMIT CIRCULAR RING BUFFER */
+#define TX_BUFFER_SIZE	(256U) /*power of 2 based buffer size for faster wrap around*/
+volatile uint8_t transmit_buffer[TX_BUFFER_SIZE];
+volatile uint16_t tx_head = 0; /*head index pointer to buffer used to produce the items
+ used by the producer*/
+volatile uint16_t tx_tail = 0; /*tail index pointer to buffer used to consume the items
+ used by the consumer the DMA*/
+volatile uint16_t dma_tx_len = 0; /*to track the number of bytes transmitted */
+volatile uint8_t dma_busy = 0; /*flag to check dma busy or idle*/
+
+/************************************************************************/
 
 
-/*important function prototypes*/
-void T0_handler(void);
-void T1_handler(void);
-void T2_handler(void);
-void T3_handler(void);
-void init_usart2_8mhz(void);
-void usart2_print(const char *str);
 
+	/* FUNCTION PROTOTYPES */
+	void T0_handler(void);
+	void T1_handler(void);
+	void T2_handler(void);
+	void T3_handler(void);
+	void idle_handler(void);
+	void init_usart2_8mhz(void);
+	void init_dma1_ch7_usart2(void);
+	void usart2_dma_print(const char *str);
+	void SVC_HANDLER_C(volatile uint32_t *sram_addr);
+	void schedule_next_task(void);
 
-/*SUPERVISOR CALL IMPLEMENTATION */
-void SVC_HANDLER_C(volatile uint32_t *sram_addr);
-
-__attribute__((naked))void SVC_Handler(void)
+	/*initialize the task stack frames with synthetic data*/
+static void init_single_task_stack(TCB_t *tcb, uint32_t TOS, void (*task_handler)(void), uint8_t tag)
 {
+		volatile uint32_t *pPSP = (uint32_t *)TOS;
+
+		tcb->task_handler = task_handler;
+		tcb->state = TASK_READY;
+		tcb->ticks_to_wait = 0;
+		list_init(&tcb->node); /*initialize the node member of the tcb to point to itself
+		a painful lesson because if initialized to NULL it means 0x00000000 which is the address
+		of the region where the vector table resides the .vector region*/
+
+		/*initialize the hardware frame xPSR | LR | PC | R12 | R3
+		 * | R2 | R1 | R0 and we use the tag to modify the LSbits in the
+		 * GPRs to identify the adddresses of the task PSP*/
+		pPSP--; *pPSP = DUMMY_XPSR; /*the XPSR value*/
+
+		pPSP--; *pPSP = ((uint32_t)task_handler) | (1U); /*the PC value*/
+
+		pPSP--; *pPSP = 0xFFFFFFFDU; /*the LR value*/
+
+		pPSP--; *pPSP = 0xCCCCCCC0U | tag; /*R12 value*/
+
+		pPSP--; *pPSP = 0x33333330U | tag; /*R3 value*/
+
+		pPSP--; *pPSP = 0x22222220U | tag; /*R2 value*/
+
+		pPSP--; *pPSP = 0x11111110U | tag; /*R1 value*/
+
+		pPSP--; *pPSP = 0x00000000U | tag; /*R1 value*/
+
+		/*initalize the software frame R11 | ... | R4*/
+
+		pPSP--; *pPSP = 0xBBBBBBB0U | tag; /*R11 value*/
+
+		pPSP--; *pPSP = 0xAAAAAAA0U | tag; /*R10 value*/
+
+		pPSP--; *pPSP = 0x99999990U | tag; /*R9 value*/
+
+		pPSP--; *pPSP = 0x88888880U | tag; /*R8 value*/
+
+		pPSP--; *pPSP = 0x77777770U | tag; /*R7 value*/
+
+		pPSP--; *pPSP = 0x66666660U | tag; /*R6 value*/
+
+		pPSP--; *pPSP = 0x55555550U | tag; /*R5 value*/
+
+		pPSP--; *pPSP = 0x44444440U | tag; /*R4 value*/
+
+		tcb->psp_value = (uint32_t)pPSP;
+	}
+
+static void init_tasks_stack(void)
+{
+		/*initialize the ready list and wait list intrusive tasks doubly circular linked lists */
+	list_init(&ready_list); list_init(&wait_list);
+
+	/*Initialize all 4 task stacks and then the idle task stack */
+
+	init_single_task_stack(&user_tasks[0], TASK_0_PSP, &T0_handler, 0);
+	insert_node(&ready_list, &user_tasks[0].node);
+	init_single_task_stack(&user_tasks[1], TASK_1_PSP, &T1_handler, 1);
+	insert_node(&ready_list, &user_tasks[1].node);
+	init_single_task_stack(&user_tasks[2], TASK_2_PSP, &T2_handler, 2);
+	insert_node(&ready_list, &user_tasks[2].node);
+	init_single_task_stack(&user_tasks[3], TASK_3_PSP, &T3_handler, 3);
+	insert_node(&ready_list, &user_tasks[3].node);
+
+	init_single_task_stack(&idle_task, IDLE_TASK_PSP, &idle_handler, 14);
+
+	/*initialize current_tcb with base address of the task 0 TCB*/
+	current_tcb = &user_tasks[0];
+
+
+	}
+
+
+/*PENDSV Handler the context switching mechanism*/
+	__attribute__((naked))void PendSV_Handler(void)
+	{
+		__asm volatile(
+				/*Observing the c compilation stages the .s assembly file is
+				 * generated by the compiler. inline assembly blocks are not
+				 * visible to the compiler hence they are added to the .s
+				 * assembler file as result we have added the instruction
+				 * .align 2 to align the insertion of this assembly code
+				 * block in the flash at 4 bytes*/
+				".align 2 \n"
+
+				/*store the SP outgoing task TOS top of stack value into GPR
+				 * using MRS Move special function register content to general
+				 * purpose register */
+
+				"MRS R0, PSP \n"
+
+				/*Store Multiple Decrement Before -  Push op in full descending stack
+				 * push + decrement. storing the software frame of the outgoing task
+				 * onto its PSP stack using the TOS value in R0. 8 registers R4 to R11
+				 * 32 bytes of data pushed onto the stack hence the R0 value is R0-32
+				 * now the TOS is at the bottom of the software frame at cell of R4 content
+				 * the ! is a write-back operator which updates the R0 with R0-32*/
+				"STMDB R0!, {R4-R11} \n"
+
+
+				/*now update the TOS value back in the TCB_t of the outgoing task*/
+
+				/*load the 32 bit address of the current_tcb pointer to the current
+				 * execution task TCB_t i.e outgoing task TCB_t using PC relative Offset
+				 * method. Since ARM M3 has Thumb2 ISA is a mix of 16 bit and 32 bit instructions
+				 * it is impossible to store an entire 32 bit address in an instruction Therefore
+				 * the core allocates 4 bytes in the FLASH called literal pool and we use the PC
+				 * which has the address of the instruction after LDR R1, =current_tcb with
+				 * the offset to find the literal pool and load the value back into the R1*/
+
+				"LDR R1, =current_tcb\n" /*LDR R1, [PC, #offset] ==> R1 = &current_tcb */
+
+				/*Note R1 holds the address of the global TCB_t * pointer variable
+				 * and not its content hence we must dereference it to get the
+				 * address held by this pointer variable*/
+
+				"LDR R2, [R1] \n" /*R2 = current_tcb*/
+
+				/*the address held by the pointer variable current_tcb is the base address
+				 * of the outgoing task TCB_t. we cannot directly access the members we need
+				 * to dereference this base address of the TCB_t as to access the
+				 * psp_value member as current_tcb->psp_value*/
+
+				"STR R0, [R2] \n" /*current_tcb->psp_value = R0 updating the TOS*/
+
+				/*now select the next task to execute schedule via next_task_scheduler*/
+
+				/*PendSV Handler is executed in Handler mode using MSP stack region.
+				 * We are using a seperate user code function to access the intrusive
+				 * ready and wait lists to schedule next task hence we must temporarilu
+				 * branch from PendSV Handler to the user code function by remaining in
+				 * the Handler mode using the MSP region */
+				"PUSH {R12, LR}\n"/*ARM ARCH PROCEDURE CALL STANDARDS have determined
+				the design of ARM m3 such that whenever there is a branch to a user
+				function the return context must be pushed onto the stack. Since LR as of now
+				holds 0xFFFFFFFD ( to return to thread mode using PSP ) we need to preserve this
+				value hence we push the LR value onto the stack but as per the AAPCS standards
+				the prologue saving the LR value requires 8 byte aligned access hence we are
+				pushing R12 as dummy register so that LR register is updated with the adddress
+				of the PendSV handler instruction to resume pendsv handler execution*/
+
+				"BL schedule_next_task \n" /*Branch with Link to schedule_next_task user
+				function and use LR to return back to the Pendsv Handler*/
+
+				"POP {R12, LR} \n" /*we pop the MSP content and LR is restored with
+				the value 0xFFFFFFFD */
+
+				/*the current_tcb a global variable is now updated with the address
+				 * of the TCB_t of the next task to execute. Therefore we must restore
+				 * the software frame of this incoming task*/
+				"LDR R1, =current_tcb \n" /*R1 = [PC, #offset] == R1 = &current_tcb*/
+
+				"LDR R2, [R1] \n" /*R2 = current_tcb the base address of the incoming
+				task TCB_t*/
+
+				"LDR R0, [R2] \n" /*R0 = current_tcb->psp_value the TOS value
+				to restore the software frame from PSP to registers*/
+
+				"LDMIA R0!, {R4-R11} \n" /*Load Multiple Increment After
+				to pop from the full descending stack pop + increment each cell
+				to R4 to R11 registers. R0 value at the end is R0 + 32
+				using ! write back R0 = R0 + 32 and now TOS is at the base
+				of the hardware frame section of the PSP of the incoming task*/
+
+				"MSR PSP,R0 \n" /*updated the SP register PSP with the TOS value to PSP
+				of the incoming task */
+
+				"BX LR \n" /*execute the LR 0xfffffffd so that execution switches
+				from handler mode to thread mode and incoming task resumes execution*/
+
+		);
+	}
+
+/*the systick handler :- the purpose of the systick handler is 2 decrement the wait times of each task and to awaken the
+ * tasks if their wait timer has expired or not. the internal clock as this point of time is 8 Mhz and we want it to fire
+ * at ever 1 ms so number of ticks = 8000,000 * 1ms is 8000 ticks so we initialize the systick downtimer LOAD register
+ * with value of 8000-1 as it is a down counter from 7999 to 0*/
+	void SysTick_Handler(void)
+	{
+		list_node_t *curr = wait_list.next;/*we start the scan from the head node
+		of the list */
+		list_node_t *next; /*to hold the address of next task in the wait list*/
+
+			while(curr != &wait_list)
+			{
+				next = curr->next;
+
+				/*extract the TCB_t base address the TCB_t as the head of the
+				 * wait list using the conatinerof macro which accepts the
+				 * curr the address of the node of the head tcb of
+				 * the wait list and the struct type as TCB_t and
+				 * the member as node to calculate the base address of the TCB_t */
+				TCB_t *T = container_of(curr, TCB_t, node); /*the acutal base address
+				of the head tcb of the wait list with which we can access all the
+				members easily*/
+
+				/*decrement the ticks of head tcb of the wait list */
+				if(T->ticks_to_wait > 0U)
+				{
+					T->ticks_to_wait--;
+				}
+
+				/*if the head tcb of the wait list has ticks decremented to 0
+				 * then we must remove the list from the wait list and add it
+				 * at the end of the ready list and update its state as reasy*/
+				if(T->ticks_to_wait == 0U)
+				{
+					T->state = TASK_READY;
+
+					/*remove the tcb from the wait list*/
+					remove_node(curr); /*here at this point the next and prev pointers
+					of the TCB_t are manipulated and made to point to itself and so
+					we used a seperate list_node_t *next to store the address
+					of the next TCB in the wait list*/
+
+					insert_node(&ready_list, curr);
+				}
+
+				curr = next; /*we traverse the entire wait list and decrement
+				the ticks of each tcb in thw wait list and if some tcb has ticks 0
+				we add it to the ready list and only then we call the pendsv handler*/
+			}
+				SCB->ICSR |= (1u << 28); /*at the end of the wait list pend the pendsv
+				handler and if no other exception handler or interrupt are running
+				pendsv handler executes. */
+	}
+
+
+	/*SVC HANDLER AND SVC_HANDLER_C*/
+	__attribute__((naked)) void SVC_Handler(void)
+	{
 			__asm volatile(
-
-					"TST LR, #4 \n"/*perform AND with LR content and 0100 i.e check
-					bit 2 of the LR to know the return thread mode stack PSP or MSP
-					0 - thread mode using MSP = Z flag is set and 1 - thread mode using PSP
-					Z flag is cleared */
-					"ITE EQ \n" /*If then else block based on the EQ equal instruction
-					checking if the Z flag is set or cleared*/
-
-					"MRSEQ R0, MSP \n" /*if Z flag is set it is return to thread mode
-					to MSP*/
-					"MRSNE R0, PSP \n"/*if the Z flag is cleared it is return to thread mode
-					to PSP*/
-
-					"B SVC_HANDLER_C" /*jump to in HANDLER MODE the SVC_HANDLER_C*/
-
+					"TST LR, #4\n" /*TST instruction performs AND operation here LR & 0b0100 and TST updates the
+					Z flag */
+					" ITE EQ \n" /*IF THEN ELSE block based on the EQ instruction which executes if block given
+					the Z flag is set and executes else block given Z flag is cleared*/
+					"MRSEQ R0, MSP \n" /*IF BLOCK = the Z flag is set which means bit 2 is 0 which means stack is msp
+					and the LR value is 0xFFFFFFF9 so for the svc_handler_c we return the address of msp
+					stack frame for thread mode*/
+					"MRSNE R0, PSP \n " /*ELSE BLOCK =  the Z flag is cleared which means bit 2 is set so the stack is PSP
+					for thread mode and the LR value is 0xFFFFFFFD so for the svc_handler_c we return the adddress of the PSP
+					stack frame*/
+					"B SVC_HANDLER_C \n" /*we jump to the SVC_HANDLER_C a user function called from the svc_handler
+					executed in handler mode in the MSP and has the PSP address or MSP in this case it is PSP passed on
+					via R0*/
 
 			);
 	}
 
-void SVC_HANDLER_C(volatile uint32_t *sram_addr)
-{
-		uint32_t pc_value = sram_addr[6]; /*PC content in the task PSP
-		sits at the offset 0x18 i.e value 24. as follows. R0 offset is 0x00
-		R1 offset is 0x04, R2 offset is 0x08, R3 offset is 0x0C, R12 offset
-		is 0x10, LR offset is 0x14 and PC offset is 0x18. the standard hardware
-		frame*/
+	/*this psp is */
+	void SVC_HANDLER_C(volatile uint32_t *sram_addr)
+	{
+			/*The current task PSP hardware frame base address is passed on in R0 as argument
+			 * for SVC_HANDLER_C by the SVC_Handler while the PSP hardware frame R0 content
+			 * has the argument for the purpose for which thread mode task calls the SVC call*/
+		/*xpsr - sram_addr[7], PC - sram_addr[6], LR - sram_addr[5], R12 - sram_addr[4]
+		 * R3 - sram_addr[3], R2 - sram_addr[2], R1 - sram_addr[1], R0 - sram_addr[0]*/
+		uint32_t pc_value = sram_addr[6];
 
-		/*extracted the SVC number using the address present in the PC content saved
-		 * by the core in the PSP stack so yes we are directly accessing the PSP
-		 * stack of the task to get the value*/
-		/*as of now pc_value is a scalar value as the address of the next instruciton
-		 * in PC*/
-
-		uint8_t svc_value = ((uint8_t *)pc_value)[-2];
-		/*pc_value is a 32 bit scalar value and SVC call is a 16 bit thumb 2
-		 * isa instruction 0xDF is SVC and then 8 bit immediate value as svc
-		 * value so we type cast the address with access of 8 bits and then
-		 * subtract 2 as in 2 bytes to access the svc value so it is
-		 * as pc_value - (2 * 8)
-		 * possible as uint8_t svc_value = ((uint16_t *)pc_value)[-1]
-		 * here i am type casting the scalar value as 32 bit value so in
-		 * this case we only subtract only as pc_value - (1 *16) */
-
-		//const char *str = (const char *)sram_addr[1]; /*passing the
-			//	string address in R1 REGISTER to send over the USART */
-			//	volatile uint32_t ticks_value = (uint32_t)sram_addr[2];
-
+		/*svc value is a 8 bit value and SVC instruction is in total 2 byte instruction
+		 * 1 byte for 0xDF and another byte for immediate 8 bit value which we require*/
+		uint8_t svc_value = ((uint8_t*)pc_value)[-2];
+		/*PC contains the address of the intstruction present after the SVC instruction
+		 * hence use that address and to move back by 2 bytes to access the address
+		 * of the svc value since each cell is of 1 byte and then dereference it
+		 * since we require a 1byte value we use uint8_t**/
 
 		switch(svc_value)
 		{
-
 		case SVC_PENDSV:
-			SCB_ICSR |= (1U << 28);
-
+			SCB->ICSR |= (1U << 28);
 				break;
 
 		case SVC_TASK_YIELD:
+				if(sram_addr[0] > 0U)
+				{
+					/*update the status and use the R0 PSP value to set the ticks of the value*/
+								current_tcb->state = TASK_BLOCK;
+								current_tcb->ticks_to_wait = (uint32_t)sram_addr[0];
+								/*remove the current_tcb from the ready list and add it at the end of the wait list*/
+								remove_node(&current_tcb->node);
+								insert_node(&wait_list, &current_tcb->node);
 
-			user_tasks[current_task].state = TASK_BLOCKED;
-			user_tasks[current_task].ticks_to_wait = sram_addr[0];
-			SCB_ICSR |= (1U << 28);
-
+				}
+					SCB->ICSR |= (1U << 28);
 				break;
 
-		case SVC_USART_SEND:
-			//const char *str = (const char *)sram_addr[0]; /*passing the
-					//string address in R1 REGISTER to send over the USART */
-			usart2_print((const char *)sram_addr[0]);
 
+		case SVC_DMA_USART:
+			 usart2_dma_print((const char *)sram_addr[0]);
 			break;
 
-		case SVC_TASK_PRIV:
-
-			__asm volatile("MOV R0, #0X02 \n"
-							"MSR CONTROL, R0 \n"); // a backdoor to restore the thread mode
-			//privilege
-
-			break;
-
+		case SVC_TASK_PAL:
+			__asm volatile(
+					"MOV R0, #0X02 \n" /*clearing the bit 0 NPRIV to restore thread mode privileged
+					access level*/
+					"MSR CONTROL, R0 \n"
+					:::"r0"
+			);
+				break;
 		default:
-
-			break;
+				break;
 		}
-
 	}
 
+	/*the mutual exclusion and synchronization mechanism */
 
-/*SYNCHRONIZATION AND MUTUAL EXCLUSION IMPLEMENTATION*/
-
-uint32_t hardware_try_lock(volatile uint32_t *lock)
-{
-		uint32_t value = 0;
-		uint32_t status;
+	uint32_t hardware_try_lock(volatile uint32_t *lock)
+	{
+		uint32_t value = 0; uint32_t status = 1;
 
 		__asm volatile(
-				"LDREX %0, [%2] \n" /*load the lock value into GPR
-				& assign the shared lock address a exclusive access tag
-				in the local access monitor */
 
-				"CMP %0, #0\n" /*compare the value register with 0 and update
-				the Z flag in the APSR. value register - 0 result is discarded
-				if the result is 0 Z is set else it is cleared
-				PURPOSE - to check if the lock is acquired or free*/
+				"LDREX %0, [%2] \n" /*LDREX instruction tags the shared lock address
+				as exclusive in the local access monitor and returns the value
+				of the shared lock variable.
 
-				"IT EQ \n" /*the if then else block whose execution depends on the
-				EQ instruction attached to Z flag. If Z flag is set --> execute immediate
-				instruction and if Z flag is cleared consider immediate instruction as NOP
-				PURPOSE - if the lock is acquired skip the immediate instruction and return 0*/
+				note:- if any exception or interrupt triggers then shared lock
+				variable loses the exclusive tag in the local access monitor*/
 
-				"STREXEQ %1, %3, [%2] \n" /*STREXEQ suceeds based on 2 parameters
-				shared lock is free lock is 0 i.e Z flag is set and shared lock
-				address has the exclusive access tag. if the write is successfull then
-				it returns 0 or it returns 1. here write numeric 1 to the shared lock
-				it is done by %3 , [%2] and then its status if the write is successfull
-				or not is stored in the %1 operand the status variable*/
+				"CMP %0, #0 \n"/*compare instruction subtracts numeric 0 from the
+				shared lock and modifies the Z flag. Z flag is set if lock -= 0
+				else its cleared. this is used in tandem with ITE block if then else
+				block to check if the lock is free or acquired.*/
 
+				"IT EQ \n" /*if the lock is free i.e Z flag set then only execute
+				the if block and if the lock was acquired skip the if block */
 
-				: "=&r"(value),"=&r"(status)
-				: "r"(lock),"r"(1)
-				:"cc","memory" /*condition code and memory flags or signals in clobber list*/
+				"STREXEQ %1, %3, [%2] \n" /*STREX instruction executes iff Z flag is set
+				i.e the lock is free and the shared lock address has exclusive tag
+				it stores the 3rd operand the value 1 to the lock var so lock is
+				acquired and if the conditions are met and  write is successful
+				the STREXEQ returns the status 0 and if it fails especiallly
+				in the case where lock is free but the lock addresss lost
+				its exclusive access status  then the status is 1*/
+
+				:"=&r"(value),"=&r"(status)
+				:"r"(lock),"r"(1)
+				:"cc","memory" /*observing the clobber list we find 2 flags cc and memory
+				cc is condition codes it is a flag that tells the compiler that assembly
+				 code has affected the APSR flags and for next instructions it should
+				 disregard the current state of the APSR flags and evaluate them again.
+				 memory in clobber list is a flag to compiler if absent causes 2 problems
+				 that affect the shared lock free and acquire mechansims :-
+
+				 Problem 1 :- absence of memory means that compiler optimizes the shared
+				 lock and status and value variables storing it in the cpu register &
+				 does not access the SRAM memory hence stale value of shared lock even
+				 though the shared lock memory address is tagged as an exclusive access
+
+				 problem 2- Absence of memory flag means that compiler can optimise instructions
+				 by reordering the memory accessess which defeats our purpose of putting the
+				 lock as a critical section variable. */
+
+				 /*in the output operand list "=r" the default assumption of GCC is that
+				  * in the inline assembly block which is a black box to GCC the input
+				  * operands are read first and then the output operands are read which
+				  * means the GCC under this assumption assigns same set of GPR to input
+				  * and output operands since there is a limited number of GPRs.
+				  * But as we observe in our assembly code using LDREX and STREXEQ it is
+				  * not the case that once input operands are read they are not used again
+				  * problems that arise when input and ouput operands are assigned same register
+				  * assume address of shared lock has R2 and the value of the lock is also assigned
+				  * R2. R2 content is address of shared lock initially 0x20000028 now
+				  * LDREX R2, [R2] value also allocated R2 and lock addr also has R2 so
+				  * now R2 is overwritten with R2 and we lost the shared lock address.
+				  * Therefore the &=r the & is an early clobber list which signals the
+				  * compiler to allocate distinct registers to input and output operands*/
 
 		);
-
-
-			return (status == 0 && value == 0) ? 1 : 0;
+			return((value == 0 && status == 0) ? 1U : 0U );
 	}
 
-void mutex_acquire(mutex_t *m)
-{
-		while(!(hardware_try_lock(&m->lock)))
+	/*function to acquire the mutex and if the acquisition fails because the
+	 * lock is acquired by another task then yield the current task using SVC call*/
+	void mutex_acquire(mutex_t *mutex)
+	{
+		while(!(hardware_try_lock(&mutex->lock)))
 		{
-				__asm volatile("SVC 0x00");
+			__asm volatile("SVC #0X00"); /*if task fails to acquire the lock
+			its state still ready we must yield it using svc call to trigger
+			the pendsv handler which saves the current task context and
+			calls the schedule_next_task*/
 		}
-			__asm volatile("DMB" :::"memory");
+			__asm volatile("DMB" ::: "memory"); /*DMB is an instruction and memory
+			is clobber list flag to compiler*/
 	}
 
-void mutex_release(mutex_t *m)
-{
+	/*function to release the shared mutex variable*/
+	void mutex_release(mutex_t *mutex)
+	{
 		__asm volatile("DMB" ::: "memory");
-			m->lock = 0;
+			mutex->lock = 0;
 	}
 
-
-/*CONTEXT SWITHCING AND INITIAL PROCESS BOOT FUNCTIONS */
-__attribute__((naked))void PendSV_Handler(void)
-{
-				__asm volatile(
-
-						".align 2 \n"
-						/*save the software frame of the outgoing task*/
-
-						"MRS R0, PSP \n"
-						"STMDB R0!, {R4-R11 }\n" /*STORE MULTIPLE DECREMENT BEFORE
-						pushed 32 bytes of register content in push + decrement operation
-						so R0 - 32 is updated using ! write back operator. R0 now points
-						to the bottom of the software frame in the PSP of the outgoing task*/
-
-						/*update the TOP OF STACK TOS value in the TCB of the
-						 * outgoing task*/
-
-						// find the current task number to access its TCB
-
-						"LDR R2, =current_task \n" /*=immediate value or =var_name
-						stores the 32 bit address or the immeidate_value in a literal
-						pool in the flash memory at an address near the current instruction
-						and uses the PC to add the relative offset and load the content
-						into the R2 -- PC RELATIVE OFFSET LITERAL POOL because thumb 2
-						ISA cannot store an entire 32 bit value when max instruction
-						length is 32 bit itself*/
-
-						"LDRB R2, [R2] \n" /*loads one byte of data from sram address to R2
-						sram address present in R2*/
-
-						"LDR R1, =user_tasks \n" /*load the base address of the TCB_t
-						array to R1 using the PC RELATIVE OFFSET LITERAL POOL METHOD*/
-
-						/*calculate the offset to access the element in
-						 * the tcb array*/
-						"ADD R3, R1, R2, LSL #5 \n" /*each tcb is 32 bytes wide therefore
-						we need to calculate the address as user_tasks + (current_task * 32)
-						which is achieved as R3 = R1 + ( R2 << 5) as LSL is logical shift
-						left R2 << 5 means current_task * 5. so we are storing the base
-						address of the TCB of the outgoing task in R3*/
-
-						"STR R0, [R3] \n" /*since psp_value is the very first element
-						of the TCB derefrencing the base address of current_task tcb also
-						provides access to the psp_value as it is same address as base
-						address of the first member. with this we have updated the
-						TOS value of the outgoing task PSP into the tcb*/
-
-						/*SEARCH FOR THE NEW TASK WHOSE STATE IS READY*/
-
-						"MOV R3, R2 \n" /*copy the current_task value present in R2 to R3*/
-
-						"FIND_READY_TASK: \n"
-
-						/*increment the current_task value as : current_task +1 % 4*/
-						"ADD R3, R3, #1 \n"
-						"AND R3, R3, #0X03 \n" /*R3 & 0011 acts same as % 4
-						works only for mod 2^X values for x > 0*/
-
-						/*with the incremented current value access the tcb of the
-						 * current task and check if it has a ready state or not*/
-						"\n ADD R0, R1, R3, LSL #5 \n" /*R0 =  user_tasks +
-						(current_task * 32)*/
-
-						"LDR R4, [R0, #0X08] \n" /*the offset of each member of the TCB is
-						psp_value is at offset 0x00, void (*task_handler)(void) is at
-						offset at 0x04, state is at offset 0x08 and ticks_to_wait is at
-						offset 0x0c. [R0, #0x08] means *( R0 + 8bytes) we load the state
-						value into the R4*/
-
-						"CMP R4, #0X00 \n" /*essentially R4 - 0 and modify Z flag and discard
-						the result. z flag is set R4 is 0 task is ready
-						else R4 is 1 task blocked*/
-
-						"BNE FIND_READY_TASK \n" /*loop back to the label if the Z
-						flag is cleared as NE stands for NE and both NE and EQ
-						are associated with the Z flag*/
-
-						/*update the current_task with the readty task
-						 * task number*/
-
-						"LDR R4, =current_task \n"/*R4 reused*/
-						"STRB R3, [R4] \n" /*current_task updated*/
-
-						/*LOAD THE READY TASK SOFTWARE FRAME */
-
-						// require the psp_value of ready task to restore
-						//from its PSP
-
-						"ADD R0, R1, R3, LSL #0X05 \n" /*base address of tcb of the
-						current task*/
-
-						"LDR R0, [R0] \n"/*load TOS value into R0 only*/
-
-						"LDMIA R0!, {R4-R11} \n"/*LOAD MULTIPLE INCREMENT
-						AFTER. loading from PSP to the cpu registers this is POP
-						R0 is updated as R0+32 as ! write back operator and R0 is
-						now at base of the hardware frame of the new task*/
-
-						"MSR PSP, R0 \n"
-
-						"LDR LR, =0XFFFFFFFD \n"
-
-						"BX LR \n" /*branch indirect to execure in thread mode
-						the exception exit. automatically restores the hardware frame*/
- 				);
-	}
-
-void init_tasks_stack(void)
-{
-		/*update the task_handler pointer to function in the TCB of each task*/
-		user_tasks[0].task_handler = T0_handler;
-		user_tasks[1].task_handler = T1_handler;
-		user_tasks[2].task_handler = T2_handler;
-		user_tasks[3].task_handler = T3_handler;
-
-		/*a temporary array to hold the TOS values*/
-		uint32_t TOS_arr[MAX_TASKS] = {TASK_0_PSP, TASK_1_PSP, TASK_2_PSP,
-		TASK_3_PSP};
-
-			for(uint8_t i = 0; i<MAX_TASKS; i++)
-			{
-				uint32_t *pPSP = (uint32_t *)TOS_arr[i];
-
-				user_tasks[i].state = TASK_READY;
-				user_tasks[i].ticks_to_wait = 0;
-
-				/*HARDWARE FRAME XPSR, PC, LR, R12, R3, R2, R1, R0*/
-
-				pPSP--;*pPSP = DUMMY_XPSR; // XPSR
-
-				pPSP--; *pPSP = ((uint32_t)user_tasks[i].task_handler) | 1U; //PC
-
-				pPSP--; *pPSP = 0xFFFFFFFDU; // LR
-
-				pPSP--; *pPSP = 0xccccccc0U | i; //R12
-
-				pPSP--; *pPSP = 0x33333330U | i; //r3
-
-				pPSP--; *pPSP = 0x22222220U | i; //r2
-
-				pPSP--; *pPSP = 0x11111110U | i; // r1
-
-				pPSP--; *pPSP = 0x00000000U | i; //r0
-
-				/*SOFTWARE FRAME R11 TO R4 */
-				pPSP--; *pPSP = 0xBBBBBBB0U | i; // r11
-				pPSP--; *pPSP = 0xAAAAAAA0U | i; //r10
-				pPSP--; *pPSP = 0x99999990U | i;//r9
-				pPSP--; *pPSP = 0x88888880U | i;//r8
-				pPSP--; *pPSP = 0x77777770U | i;//R7
-				pPSP--; *pPSP = 0x66666660U | i;//R6
-				pPSP--; *pPSP = 0x55555550U | i;//r5
-				pPSP--; *pPSP = 0x44444440U | i;//r4
-
-				user_tasks[i].psp_value = (uint32_t)pPSP;
-
-			}
-	}
-
-
-/*the systick handler performs 2 functions. decrements the ticks
- * while the task remains blocked and if the ticks become 0
- * wake the tasks up and triggers the pendsv handler*/
-void SysTick_Handler(void)
-{
-		for(uint8_t i = 0; i<MAX_TASKS; i++)
-		{
-			if((user_tasks[i].state == TASK_BLOCKED ) && (user_tasks[i].ticks_to_wait > 0))
-			{
-				user_tasks[i].ticks_to_wait--;
-			}
-
-			if(user_tasks[i].ticks_to_wait == 0)
-			{
-				user_tasks[i].state = TASK_READY;
-			}
-
-		}
-		SCB_ICSR |= (1U << 28); /*systick handler is executed in handler mode
-						so we do not need svc call to access the Interrupt control and state
-						register*/
-	}
-
-/*PENDSV HANDLER EXECUTES WITH AN ASSUMPTION THAT EACH TASK HAS BEEN EXECUTED ONCE SO
- * FOR IT THERE IS ALWAYS A CONTEXT SWITCH HENCE WE EXPLICITLY BEGIN THE TASK 0
- * EXECUTION */
-__attribute__((naked))void launch_task_0(void)
-{
+	/*launching the task 0 manually the software and the hardware frame from task 0
+	 * psp onto the cpu registers to kick start the process of task execution.*/
+	__attribute__((naked))void launch_task_0(void)
+	{
 		__asm volatile(
-				/*this code is executed in thread mode with msp in PRIVILEGED ACCESS
-						 * SINCE THIS IS IN THREAD MODE MUST MANUALLY LOAD THE SOFTWARE AND
-						 * THE HARDWARE FRAME. INITIALLY THE TOS VALUE FOR EACH TASK IS AT
-						 * THE BOTTOM OF THE SOFTWARE FRAME IN THE PSP*/
 
-							"LDR R0, =user_tasks \n"
-							"LDR R0, [R0] \n" /*the PSP value of tcb of task 0 */
 
-							"LDMIA R0!, {R4-R11} \n" /*Load the software frame popping
-							so R0 is updated with R0 + 32. TOS is bottom of the hardware frame*/
+				"LDR R0, =current_tcb \n" /*R0 = &current_tcb using the PC offset
+						literal pool method*/
+						"LDR R0, [R0] \n" /*R0 = &user_task[0] tcb address */
+						"LDR R0, [R0] \n" /*R0 = current_tcb->psp_value,user_task[0].psp_value*/
 
-							/*MUST RESTORE HARDWARE FRAME MANUALLY. CANNOT RESTORE XPSR IN THREAD
-							 * MODE. IT IS ONLY HANDLED BY HANDLER MODE HENCE FOR TASKS 1, 2 AND 3
-							 * WE ARE STORING IT IN ITS PSP HERE WE ALREADY ARE IN THREAD MODE
-							 * WITH T BIT SET AND THE TASK_0_HANDLER ALREADY HAS A BIT 0 SET
-							 * FOR THE T BIT */
-							"MSR PSP, R0\n" /*updated with new TOS in the current SP*/
+						/*Load the software frame from the task 0 PSP
+						 * to its registers  */
+						"LDMIA R0!, {R4-R11} \n"/*load the software frame into the r4-r11
+						cpu registers using the Load multiple increment after which is a pop
+						operation so the R0 content is incremented from lower addr range to
+						higher addr range. so 8 regisrers each of 4 bytes 32 bytes of data
+						R0 + 32 which is updated to R0 using the ! write back operator.*/
 
-							/*set the CONTROL BIT 1 SPSEL BIT FOR THREAD MODE TO USE PSP
-							 * SET THE CONTROL BIT 0 NPRIV FOR NON PRIV THREAD MODE IN PSP*/
-							"MOV R0, #0X03 \n"
-								/*AT THIS POINT THREAD MODE WAS PRIVILEGED USING MSP*/
-							"MSR CONTROL, R0\n"
-							/*FROM NOW ON THREAD MODE IN NON PRIV MODE USING PSP */
+						"MSR PSP, R0 \n" /*update the TOP OF STACK value for Task 0 PSP
+						into the banked SP register PSP*/
 
-							"ISB \n" /*INSTRUCTION SYNCHRONIZATION BARRIER. M3 CORE
-							WORKS AS FETCH-DECODE-EXECUTE CYCLE SO IT FETCHES INSTRUCTIONS
-							AHEAD WHILE DECODING FEW INSTRUCTIONS AT THE SAME TIME FEW
-							INSTRUCTIONS ALREADY UNDER EXECUTION SO IF THE INSTRUCTIONS
-							POST MSR CONTROL , R0 ARE ALREADY FETCHED AND DECODED AND
-							BEGIN EXECUTION BEFORE THE CONTROL MODIFICATION TAKE ITS
-							EFFECT THE SUBSEQUENT INSTRUCTIONS INVOLVING POP MUGHT EXECUTE
-							USING MSP AND NOT TASK_0 PSP IN THE ABSENCE OF ISB. WITH
-							ISB IT FLUSHES THE PIPELINE AND RE FETCHES ALL THE INSTRUCTIONS
-							SO THAT CONTROL MODIFICATION TAKES PLACE*/
+						/*With thread mode in Privileged access level we can modify the CONTROL
+						 * register :- hence using this mode we launch task 0 explicitly
+						 * and set the thread mode to non privileged access level
+						 * and to use the PSP stack for thread mode*/
+						"MOV R0, #0X03 \n" /*bit 0 in CONTROL is NPRIV bit setting it means
+						thread mode uses the privileged access level and bit 1 is SPSEL bit
+						Stack Pointer Selection bit setting it enables PSP as current SP
+						for thread mode tasks*/
 
-							"POP {R0-R3,R12,LR} \n" /*YES THE CURRENT SP IS UPDATED
-							AND POINTS TO THE PC CONTENT */
+						"MSR CONTROL, R0 \n" /*At this point the stack for thread mode
+						changes to PSP and the mode in non privileged access level therefore
+						we must flush the instruction pipeline and re fetch all the instructions
+						and restart the fetch -decode - execute cycle because the instructions
+						fetched decoded to execute using the MSP hence we use the instruction
+						synchronization barrier ISB instruction*/
 
-							"POP {R0} \n" /*POPPING THE ADDRESS  T0_Handler | 1U
-							into R0. SO WHY NOT RESTORE THE PC CONTENT INTO THE PC
-							WELL THIS IS THREAD MODE CODE SO PC IS POINTING  TO THE
-							NEXT ASSEMBLY INSTRUCTION TO BE EXECUTED */
+						"ISB \n"
 
-							"ADD SP, SP, #4 \n" /*SKIPPING THE XPSR CONTENT
-							BECAUSE THREAD MODE IN PSP WITH NPAL CANNOT ACCESS IT
-							EXCEPT MSR OR MRS AND IT IS ONLY ACCESSED BY THE HANDLER
-							MODE. SINCE HANDLER MODE RESTORES THE TASKS 1, 2 AND 3
-							HARDWARE CONTEXT IT ACCESSES THE XPSR.*/
+						/*manually loading the hardware frame in the cpu registers using the SP
+						 * and we cannot use LDMIA with R0 as R0 is part of the hardware frame
+						 * and could corrupt the hardware frame data using R0 to update the hardware
+						 * frame but R0 is part so real risk of hardware frame being overwriiten*/
+							"POP {R0-R3,R12,LR} \n" /*this can be understood as
+							LDMIA SP!, {R0-R3, R12, LR} as well. here we are loading the
+							24 Bytes of data onto the CPU register and now the SP points
+							to the PSP cell with the PC content.*/
 
-							"BX R0 \n" /*launch the T0_handler*/
+							"POP {R0} \n" /*we are popping the content of the PC
+							the T0_Handler | 1U address to R0 */
+							"ADD SP, SP, #0X04 \n" /*XPSR content is restored by the hardware
+							and EPSR within XPSR is a special function register which cannot accessed
+							using the MSR, MRS. only IPSR and APSR can be accessed */
+
+							"BX R0 \n" /*R0 = T0_handler | 1u so it immediately triggers
+							the execution of T0_handler*/
+
+
 
 		);
+
 	}
+
+	/*next task scheduler*/
+		void schedule_next_task(void)
+		{
+			__asm volatile("CPSID I" ::: "memory"); /*CPS change processor state
+			ID Interrupt disabled and flag I stands for set bit in the PRIMASK register
+			schedule_next_task is called from the PendSV Handler which has the lowest
+			priority. so we must ensure that no configurable exceptions such as systick
+			timer interrupt the pendsv handler also the reason pendsv handler has the lowest
+			priority and that CPSID I ensures schedule_next_task is not interrupted*/
+
+			/*if the current task is not idle task and given the task is still in the ready state
+			 * and the task is preempted by the systick handler then as per the round robin
+			 * the task is removed from the ready list and inserted at the back of the list*/
+			if((current_tcb != &idle_task) && (current_tcb->state == TASK_READY))
+			{
+				remove_node(&current_tcb->node);
+				insert_node(&ready_list, &current_tcb->node);
+			}
+
+			/*if all the tasks are in wait list */
+			if(is_list_empty(&ready_list))
+			{
+				current_tcb = &idle_task;
+			}
+
+			/*the ready list has atleast one node*/
+			else
+			{
+				current_tcb = container_of(ready_list.next, TCB_t, node);
+			}
+
+			__asm volatile("CPSIE I" ::: "memory"); /*CPS change processor state instruction
+			IE interrupt enable with flag I clearing the bit in PRIMASK enabling all the
+			configurable interrupts again*/
+		}
+
+
+
+	/* BARE METAL USART2 and DMA drivers */
+	void init_usart2_8mhz(void)
+	{
+	    RCC_APB2ENR |= (1U << 2);
+	    RCC_APB1ENR |= (1U << 17);
+
+	    gpioa->CRL &= ~(0xFFU << 8);
+	    gpioa->CRL |= (0x4BU << 8);
+
+	    usart2->BRR = 0x0045; /*115200U baud rate for 8 MHz clock*/
+	    usart2->CR3 |= (1U << 7); /*Set the bit DMAT DMA transmit
+	    usart2 recieves bytes of data from DMA for transmission*/
+	    usart2->CR1 |= (1U << 13) | (1U << 3);
+	}
+
+	void init_dma1_ch7_usart2(void)
+	{
+		RCC_AHBENR |= (1U <<0); /*enable clock for DMA1*/
+
+		/*DMA channel 7  = index 6*/
+		dma1->channel[6].CCR = 0U;
+		dma1->IFCR = (1U << 24); /*clear all the channel 7 flags*/
+		dma1->channel[6].CPAR = (uint32_t)&usart2->DR; /*the destination
+		peripheral address register*/
+
+		/*MINC = 1 ( bit 7) to send blocks of data sequentially to USART2
+		 * DIR = 1 (bit 4) as this is MEM TO PERIPHERAL mode using DMA
+		 * TCIE = 1 (bit 1) Transmit complete interrupt enable set
+		 * when a single block of data is transmitted out of DMA
+		 * PSIZE/MSIZE = 00 as the block size is 1 byte i.e 8 bits*/
+		dma1->channel[6].CCR = (1U << 7) | (1U << 4) | (1U << 1);
+
+		/*enable the interrupt for DMA 1 channel 7 IRQ handler*/
+		nvic->ISER[17 >> 5] |= (1U << (17 & 31)); /*same as
+		nvic->ISER[17/32] |= (1U << (17 % 32)); since its 2^x
+		form we can use these formulae as well*/
+
+		/*IMPORTANT - MUST SET THE PRIORITY OF THE DMA IRQ HANDLER
+		 * SAME AS THE SVC CALL AND SYSTICK HANDLER BECAUSE WE NEED
+		 * TO MODIFY THE tx_tail INDEX POINTER BASED ON SINGLE
+		 * BURST OF DATA TRANSFER TO USART2 HENCE DMA IRQ
+		 * CANNOT BE PRE EMPTED BY SYSTICK HANDLER*/
+		nvic->IPR[17] = 0x80U; /*systick = svc = DMA1 channel 7 IRQ
+		priority is same as 0x80U*/
+
+	}
+
+/*to kick start the DMA transmission */
+static void dma_kick_tx(void)
+{
+	/*Assuming the task is in the critical section OR
+	 * the DMA channel 7 IRQ handler cals*/
+
+	/*for sequential transmission the DMA must know the number of blocks of data
+	 * to transmit so number of active blocks of transfer can be found in 2 ways
+	 * if tx_head > tx_tail then tx_head - tx_tail as blocks are contiguous and
+	 * present between the 2 index*/
+		if(tx_head > tx_tail)
+		{
+			dma_tx_len = tx_head - tx_tail;
+		}
+
+		/*the data is spread across in 2 sections of the buffer for tx_tail > tx_head
+		 * so data blocks are present betweeen tx_tail and tx_head so section 1 is
+		 * data blocks between tx_tail to end of buffer and when tx_wraps around
+		 * it again comes to above case so this else is for the tx_tail to end of
+		 * buffer*/
+		else
+		{
+			dma_tx_len = TX_BUFFER_SIZE	- tx_tail;
+		}
+
+		dma1->channel[6].CCR &= ~(1U << 0); /*lsbit isolated and remaining bits as
+		it is CCR & 0xfffffffE*/
+		/*always the consumer consumes using the tx_tail hence the consumption begins
+		 * where the tx_tail points*/
+		dma1->channel[6].CMAR = (uint32_t)&transmit_buffer[tx_tail];
+		/*the number of blocks to transmit or to consume*/
+		dma1->channel[6].CNDTR = (uint32_t)dma_tx_len;
+		/*start the dma transfer by setting the bit 0*/
+		dma1->channel[6].CCR |= (1U << 0);
+
+	}
+
+/*the function each task will call this is the producer where the task's
+ * string is copied into the buffer for transmission -- executed in handler mode
+ * using the SVC call  */
+void usart2_dma_print(const char *string)
+{
+		__asm volatile("CPSID I":::"memory"); /*setting the PRIMASK bit using CPS
+		change processor state instruction to disable the configurable exceptions
+		and the interrupts so that the task string to buffer copy the producer
+		process can occur. Only NMI and HardFault can occur as base priority level
+		is raised to 0 so only exceptions with priority < 0 can execute*/
+
+		while(*string != '\0')
+		{
+			uint16_t next_head_pos = (tx_head + 1U) & (TX_BUFFER_SIZE - 1);
+
+				if(next_head_pos == tx_tail)
+				{
+					break; /*the buffer is full cannot produce */
+				}
+					transmit_buffer[tx_head] = (uint8_t)(*string);
+					tx_head = next_head_pos;
+					string++;
+		}
+
+		/*if the dma is not transmitting and if the buffer is not empty
+		 * tx_tail == tx_head is the buffer empty condition*/
+			if((!dma_busy) && (tx_tail != tx_head ))
+			{
+				dma_busy = 1U;
+				dma_kick_tx();
+			}
+
+			__asm volatile("CPSIE I" ::: "memory"); /*clear the PRIMASK bit using
+			CPS instruction */
+	}
+
+void DMA1_Channel7_IRQHandler(void)
+{
+	/*if a single burst of blocks is transmitted out of DMA */
+		if(dma1->ISR & (1U << 25))
+		{
+			dma1->IFCR |= (1U << 25); /*clear the TCIF*/
+			dma1->channel[6].CCR &= ~(1U << 0);
+
+			/*update the tx_tail and since DMA transmits in MINC mode
+			 * we need to update the tx_tail in terms of number of
+			 * blocks of data transferred*/
+			tx_tail = (tx_tail + dma_tx_len) & (TX_BUFFER_SIZE - 1U); /*as the buffer
+			size is 256 in terms of 2^x hence value & (2^x) -1 yields the same
+			result as value % (2^x)*/
+
+			/*now check if there is section 1 data blocks remaining to transfer
+			 * post wrap around -- can be checked if tx_tail !=  tx_tail
+			 * if so then again attempt the transfer*/
+
+			if(tx_tail != tx_head)
+			{
+				dma_kick_tx();
+			}
+
+			/*and if all the data blocks are trasnferred then resume
+			 * nothing*/
+			else
+			{
+				dma_busy = 0;
+			}
+		}
+	}
+
 
 int main(void)
 {
-	/*set the priority of the SVC handler and systick. since both of them
-	 * access the tcb to update the state and modify the ticks_to_wait
-	 * reached one conclusion keep their priorities completely same*/
+	SCB->SHPR3 |= (0x80U << 24) | (0xFFU << 16);
+	    SCB->SHPR2 |= (0x80U << 24);
 
-	SCB_SHPR3 |= (0x80 << 24) | (0xFF << 16); // this is pendsv priority lowest
+	    systick->LOAD = 8000U - 1U;
+	    systick->VAL  = 0U;
+	    systick->CTRL = (1U << 2) | (1U << 1) | (1U << 0);
 
-	SCB_SHPR2 |= (0x80 << 24 );
+	    init_tasks_stack();
+	    init_usart2_8mhz();
+	    init_dma1_ch7_usart2();
+	    launch_task_0();
 
-	/*CONFIGURE THE SYSTICK HANDLER*/
-	SYSTICK_LOAD = 8000-1;
-	SYSTICK_VAL = 0;
-	SYSTICK_CONTROL = (1U << 2) | (1U << 1) | (1U << 0);
-
-	init_tasks_stack();
-
-	init_usart2_8mhz();
-
-	launch_task_0();
-
-
-    /* Loop forever */
-	for(;;);
-}
-
-/*BARE METAL USART2 DRIVER CODE*/
-void init_usart2_8mhz(void)
-{
-	RCC_APB2ENR |= (1U << 2); /*Bit 2 enables the I/O Port A Clock enable*/
-	RCC_APB1ENR	|= (1u << 17); /*Bit 17 enables USART2EN USART2 clock enable*/
-
-	/*Configure PA2 (TX) as as Alt. Function output and PA3 (Rx) as input*/
-	GPIOA_CRL &= ~(0xFFU << 8); /*clear the configurations for PA2 and PA3 */
-	GPIOA_CRL |= (0x4BU << 8); /*sets pin 2 for alternate function push pull
-	(TX) and pin 3 for input*/
-
-	/*Baud rate is 115200 default assuming 8MHz clock */
-	USART2_BRR = 0x0045;
-
-	/*Enable the usart (UE) and  TX (TE)*/
-	USART2_CR1 |= (1U << 13) | (1U << 3);
-
-	}
-
-void usart2_print(const char *str) {
-    while (*str) { /* Loops through the string array until it hits the null terminator '\0' */
-        while (!(USART2_SR & (1U << 7))); /* Blocks CPU execution until the TXE (Transmit Empty) flag turns 1 */
-        USART2_DR = (*str++ & 0xFF); /* Pushes one 8-bit character into the hardware transmission buffer and increments the pointer */
-    }
+	    for (;;);
 }
 
 
-/*each task stores 2 things :- 1) the base address of the string literal
- * 2) the task yield value based on the current task */
 
-void T0_handler(void)
-{
-	volatile uint32_t t0_yield_value = 500;
-		while(1)
-		{
-			mutex_acquire(&m);
-
-			const char *task0_string = "THIS IS TASK 0\r\n"; // a string literal constant
-		//	__asm volatile(
-
-					//			"MOV R1, %0 \n" /*load the string base address */
-						//		"MOV R2, %1 \n"/*load the custom ticks value*/
-						//		"SVC #0X02\n"/*supervisor call to access usart*/
-							//	::"r"(task0_string),"r"(t0_yield_value)
-					//	);
-			__asm volatile("MOV R0, %0 \n"
-								"SVC #0X02 \n"
-								::"r"(task0_string):"memory");
-
-
-
-						mutex_release(&m);
-						__asm volatile("MOV R0, %0 \n"
-								"SVC #0X01 \n"
-								::"r"(t0_yield_value):"memory");
-		}
+	/* USER TASKS + IDLE TASK */
+	void idle_handler(void)
+	{
+	    while (1)
+	    {
+	    }
 	}
 
+	void T0_handler(void)
+	{
+	    volatile uint32_t t0_yield_value = 500;
+	    while (1)
+	    {
+	        mutex_acquire(&mutex);
+	        const char *task0_string = "THIS IS TASK 0\r\n";
+	        __asm volatile("MOV R0, %0 \n"
+	                       "SVC #0X02 \n"
+	                       :: "r"(task0_string) : "r0", "memory");
+	        mutex_release(&mutex);
 
-void T1_handler(void)
-{
-	volatile uint32_t t1_yield_value = 750;
-		while(1)
-		{
-			mutex_acquire(&m);
-
-			const char *task1_string = "THIS IS TASK 1\r\n";
-
-			__asm volatile("MOV R0, %0 \n"
-					"SVC #0X02 \n"
-					::"r"(task1_string):"memory");
-
-
-
-			mutex_release(&m);
-			__asm volatile("MOV R0, %0 \n"
-					"SVC #0X01 \n"
-					::"r"(t1_yield_value):"memory");
-
-		}
+	        __asm volatile("MOV R0, %0 \n"
+	                       "SVC #0X01 \n"
+	                       :: "r"(t0_yield_value) : "r0", "memory");
+	    }
 	}
 
+	void T1_handler(void)
+	{
+	    volatile uint32_t t1_yield_value = 750;
+	    while (1)
+	    {
+	        mutex_acquire(&mutex);
+	        const char *task1_string = "THIS IS TASK 1\r\n";
+	        __asm volatile("MOV R0, %0 \n"
+	                       "SVC #0X02 \n"
+	                       :: "r"(task1_string) : "r0", "memory");
+	        mutex_release(&mutex);
 
-void T2_handler(void)
-{
-	volatile uint32_t t2_yield_value = 1000;
-		while(1)
-		{
-			mutex_acquire(&m);
-
-			const char *task2_string = "THIS IS TASK 2\r\n";
-
-			__asm volatile("MOV R0, %0 \n"
-								"SVC #0X02 \n"
-								::"r"(task2_string):"memory");
-
-
-
-						mutex_release(&m);
-						__asm volatile("MOV R0, %0 \n"
-								"SVC #0X01 \n"
-								::"r"(t2_yield_value):"memory");
-		}
+	        __asm volatile("MOV R0, %0 \n"
+	                       "SVC #0X01 \n"
+	                       :: "r"(t1_yield_value) : "r0", "memory");
+	    }
 	}
 
+	void T2_handler(void)
+	{
+	    volatile uint32_t t2_yield_value = 1000;
+	    while (1)
+	    {
+	        mutex_acquire(&mutex);
+	        const char *task2_string = "THIS IS TASK 2\r\n";
+	        __asm volatile("MOV R0, %0 \n"
+	                       "SVC #0X02 \n"
+	                       :: "r"(task2_string) : "r0", "memory");
+	        mutex_release(&mutex);
 
-void T3_handler(void)
-{
-	volatile uint32_t t3_yield_value = 1250;
-		while(1)
-		{
-			mutex_acquire(&m);
-
-			const char *task3_string = "THIS IS TASK 3\r\n";
-
-			__asm volatile("MOV R0, %0 \n"
-								"SVC #0X02 \n"
-								::"r"(task3_string):"memory");
-
-
-
-						mutex_release(&m);
-						__asm volatile("MOV R0, %0 \n"
-								"SVC #0X01 \n"
-								::"r"(t3_yield_value):"memory");
-		}
+	        __asm volatile("MOV R0, %0 \n"
+	                       "SVC #0X01 \n"
+	                       :: "r"(t2_yield_value) : "r0", "memory");
+	    }
 	}
+
+	void T3_handler(void)
+	{
+	    volatile uint32_t t3_yield_value = 1250;
+	    while (1)
+	    {
+	        mutex_acquire(&mutex);
+	        const char *task3_string = "THIS IS TASK 3\r\n";
+	        __asm volatile("MOV R0, %0 \n"
+	                       "SVC #0X02 \n"
+	                       :: "r"(task3_string) : "r0", "memory");
+	        mutex_release(&mutex);
+
+	        __asm volatile("MOV R0, %0 \n"
+	                       "SVC #0X01 \n"
+	                       :: "r"(t3_yield_value) : "r0", "memory");
+	    }
+	}
+
