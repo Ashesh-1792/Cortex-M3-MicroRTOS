@@ -977,12 +977,16 @@ void DMA1_Channel7_IRQHandler(void)
 
 int main(void)
 {
-	SCB->SHPR3 |= (0x80U << 24) | (0xFFU << 16);
-	    SCB->SHPR2 |= (0x80U << 24);
+	SCB->SHPR3 |= (0x80U << 24) | (0xFFU << 16); /*setting the Systick priority to 0x80 same as SVC
+	and setting the PendSV priority to lowest to have un interrupted task context switching*/
+	    SCB->SHPR2 |= (0x80U << 24); /*setting the SVC call priority to 0x80 same as systick*/
 
-	    systick->LOAD = 8000U - 1U;
+	    systick->LOAD = 8000U - 1U; /*8 mhz * 1 ms hence 8000 ticks and since this is a down counter 
+		0 to 7999U*/
 	    systick->VAL  = 0U;
-	    systick->CTRL = (1U << 2) | (1U << 1) | (1U << 0);
+	    systick->CTRL = (1U << 2) | (1U << 1) | (1U << 0); /*CLOCK SOURCE (Bit 2) set to internal
+		8 Mhz, TICKINT ( Bit 1) assert systick exception request when down counter reaches 0
+		ENABLE (Bit 0) */
 
 	    init_tasks_stack();
 	    init_usart2_8mhz();
